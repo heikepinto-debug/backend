@@ -8,6 +8,7 @@
 // ============================================================
 import { FastifyInstance } from 'fastify'
 import { withTenant, can } from '../lib/core.js'
+import { quoteLinesTotal } from './quote.js'
 
 export async function todayRoutes(app: FastifyInstance) {
   app.get('/today', async (req: any, reply) => {
@@ -71,7 +72,7 @@ export async function todayRoutes(app: FastifyInstance) {
                              where s.job_order_id = any(${ids}) and s.tenant_id = ${tid} and s.status <> 'not_done'),0)
                  + coalesce((select sum(coalesce(i.price,0)) from job_service_items i join job_services s on s.id = i.job_service_id
                              where s.job_order_id = any(${ids}) and s.tenant_id = ${tid} and s.status <> 'not_done'),0) as total`
-          total = Number(t?.total || 0)
+          total = Number(t?.total || 0) + await quoteLinesTotal(tx, tid, ids)
         }
         add('collect', lista, { total })
       }

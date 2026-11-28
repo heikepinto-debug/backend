@@ -107,11 +107,14 @@ export async function adminRoutes(app: FastifyInstance) {
                  where tenant_id = ${tid} and ((flow = 'cost' and group_name = 'Operação') or flow = 'revenue')`
 
         // 5) Checklist de QC base (os mesmos 20 itens de referência).
-        await tx`
-          insert into qc_items (tenant_id, section, label, required, sort_order)
-          select ${tid}, section, label, required, sort_order
-          from qc_items where tenant_id = (select id from tenants where slug = 'fuel-injection-technology')
-          on conflict do nothing`
+        // (lidos fora do isolamento entre oficinas: a lista-modelo é de outra oficina)
+        const modelo = await sql`
+          select section, label, required, sort_order, conditional_old_parts, conditional_docs from qc_items
+          where active = true and tenant_id = (select tenant_id from qc_items group by tenant_id order by min(created_at) limit 1)`
+        for (const q of modelo) {
+          await tx`insert into qc_items (tenant_id, section, label, required, sort_order, conditional_old_parts, conditional_docs)
+                   values (${tid}, ${q.section}, ${q.label}, ${q.required}, ${q.sort_order}, ${q.conditional_old_parts}, ${q.conditional_docs})`
+        }
 
         await audit(tx, tid, req.user.sub, 'workshop.create', 'tenant', tid, { slug: d.slug, name: d.name })
         return { tenantId: tid, ownerId: owner.id }

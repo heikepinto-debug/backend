@@ -6,6 +6,8 @@
 //   · tudo configurável (etapa de autorização liga/desliga por oficina)
 // ============================================================
 import { syncCarPaymentToLedger } from './ledger.js'
+import { loadDiag, queixasSemCausa } from './diag.js'
+import { quoteLinesTotal } from './quote.js'
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { withTenant, audit, can, supabase, BUCKET } from '../lib/core.js'
@@ -197,7 +199,7 @@ export async function osRoutes(app: FastifyInstance) {
         const podePreco = can(req.user.perms, 'pricing:manage')
         const services = await tx`
           select s.id, s.type_name, s.status, s.status_note, s.assigned_to, s.notes,
-                 s.source, s.from_problem_id,
+                 s.source, s.from_problem_id, s.cause_id,
                  s.outsourced, s.supplier_id, s.outsource_status,
                  ${podeCusto ? tx`s.supplier_cost` : tx`null::numeric`} as supplier_cost,
                  ${podePreco ? tx`s.price` : tx`null::numeric`} as price,
@@ -231,7 +233,9 @@ export async function osRoutes(app: FastifyInstance) {
         const team = await tx`select id, full_name from users where tenant_id = ${req.user.tid} and active = true order by full_name`
         // Catálogo de tipos de serviço (para acrescentar serviços rápido).
         const serviceTypes = await tx`select id, name from service_types where tenant_id = ${req.user.tid} and active = true order by sort_order, name`
-        return { jo, problems, services, team, serviceTypes, diagAuthorizationOn: tenant?.diag_authorization_on ?? true, scanRequired: tenant?.scan_required ?? true }
+        const diag = await loadDiag(tx, req.user.tid, joId)
+        return { jo, problems, services, team, serviceTypes, checks: diag.checks, causes: diag.causes,
+          diagAuthorizationOn: tenant?.diag_authorization_on ?? true, scanRequired: tenant?.scan_required ?? true }
       })
     } catch (e: any) {
       app.log.error({ err: e, joId }, 'os load failed')
@@ -297,8 +301,11 @@ export async function osRoutes(app: FastifyInstance) {
     if (!b.success) return reply.code(400).send({ error: 'Dados inválidos' })
     const d = b.data
     return withTenant(req.user.tid, async (tx) => {
-      const [svc] = await tx`select id from job_services where id = ${req.params.sid} and tenant_id = ${req.user.tid}`
+      const [svc] = await tx`select s.id, jo.status as jo_status from job_services s join job_orders jo on jo.id = s.job_order_id where s.id = ${req.params.sid} and s.tenant_id = ${req.user.tid}`
       if (!svc) return reply.code(404).send({ error: 'Serviço não encontrado' })
+      if (d.price !== undefined && svc.jo_status === 'quote_sent') return reply.code(409).send({ error: 'O orçamento já foi enviado ao cliente. Para mexer nos valores, regista primeiro que o cliente pediu alterações.' })
+      // preço escrito à mão = preço fixo (deixa de ser horas × taxa)
+      if (d.price !== undefined) await tx`update job_services set labor_hours = null, labor_rate = null where id = ${req.params.sid} and tenant_id = ${req.user.tid}`
       if (d.price !== undefined) await tx`update job_services set price = ${d.price} where id = ${req.params.sid} and tenant_id = ${req.user.tid}`
       if (d.departmentId !== undefined) await tx`update job_services set department_id = ${d.departmentId} where id = ${req.params.sid} and tenant_id = ${req.user.tid}`
       await audit(tx, req.user.tid, req.user.sub, 'job_service.pricing', 'job_service', req.params.sid, d)
@@ -477,6 +484,7 @@ export async function osRoutes(app: FastifyInstance) {
       let total = 0
       for (const s of svcs) total += Number(s.price) || 0
       for (const it of items) total += Number(it.price) || 0
+      total += await quoteLinesTotal(tx, req.user.tid, [joId])   // outras linhas do orçamento (consumíveis, diagnóstico…)
       const [jo] = await tx`select payment_status, paid_amount, paid_method, paid_at from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
       return { total, paymentStatus: jo?.payment_status || 'unpaid', paidAmount: jo?.paid_amount ?? null, paidMethod: jo?.paid_method ?? null, paidAt: jo?.paid_at ?? null }
     })
@@ -525,15 +533,22 @@ export async function osRoutes(app: FastifyInstance) {
       typeName: z.string().min(1).max(160),
       serviceTypeId: z.string().uuid().nullable().optional(),
       notes: z.string().max(600).nullable().optional(),
+      causeId: z.string().uuid().nullable().optional(),   // a causa do diagnóstico de onde este serviço nasce
     }).safeParse(req.body)
     if (!b.success) return reply.code(400).send({ error: 'Falta o nome do serviço.' })
     const d = b.data
     return withTenant(req.user.tid, async (tx) => {
       const [jo] = await tx`select id from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
       if (!jo) return reply.code(404).send({ error: 'OS não encontrada' })
+      let causeId: string | null = null
+      if (d.causeId) {
+        const [c] = await tx`select id from diag_causes where id = ${d.causeId} and job_order_id = ${joId} and tenant_id = ${req.user.tid}`
+        if (!c) return reply.code(400).send({ error: 'Essa causa não é deste carro.' })
+        causeId = c.id
+      }
       const [svc] = await tx`
-        insert into job_services (tenant_id, job_order_id, service_type_id, type_name, status, source, notes, created_by)
-        values (${req.user.tid}, ${joId}, ${d.serviceTypeId ?? null}, ${d.typeName.trim()}, 'pending', 'added', ${d.notes?.trim() || null}, ${req.user.sub})
+        insert into job_services (tenant_id, job_order_id, service_type_id, type_name, status, source, notes, created_by, cause_id)
+        values (${req.user.tid}, ${joId}, ${d.serviceTypeId ?? null}, ${d.typeName.trim()}, 'pending', 'added', ${d.notes?.trim() || null}, ${req.user.sub}, ${causeId})
         returning id`
       await tx`insert into job_service_transitions (tenant_id, job_service_id, from_status, to_status, reason, changed_by)
         values (${req.user.tid}, ${svc.id}, null, 'pending', 'Adicionado ao orçamento', ${req.user.sub})`
@@ -829,6 +844,10 @@ export async function osRoutes(app: FastifyInstance) {
       // Novo workflow: sem diagnóstico electrónico (ou excepção justificada) não se fecha o diagnóstico.
       if ((tenant?.scan_required ?? true) && jo.scan_status === 'pending')
         return reply.code(400).send({ error: 'Falta o diagnóstico electrónico (scan). Junta o relatório ou pede à gestão para justificar a excepção.', needsScan: true })
+      // Cada queixa tem de ficar com uma causa, ou com um "sem causa encontrada" justificado.
+      const semCausa = await queixasSemCausa(tx, req.user.tid, joId)
+      if (semCausa > 0)
+        return reply.code(400).send({ error: semCausa === 1 ? 'Há 1 queixa ainda sem causa. Liga-a a uma causa ou regista "sem causa encontrada".' : `Há ${semCausa} queixas ainda sem causa. Liga cada uma a uma causa ou regista "sem causa encontrada".`, needsCauses: semCausa })
       const authOn = tenant?.diag_authorization_on ?? true
       const next = authOn ? 'diagnosis_review' : 'awaiting_quote'
       await tx`update job_orders set status = ${next}, diagnosis_notes = ${notes || null},

@@ -138,6 +138,13 @@ function buildPdf(data: any): Promise<Buffer> {
     field('Itens presentes', items.length ? items.join(', ') : 'Nenhum assinalado')
     field('Objectos declarados', data.declared_valuables)
     if (data.battery_reference) field('Referência da bateria', data.battery_reference)
+    // Diagnóstico electrónico feito antes da assinatura: fica a constar da ficha que o cliente assina.
+    if (data.scan_status === 'done' && data.scan_at && (!data.signed_at || new Date(data.scan_at) <= new Date(data.signed_at))) {
+      const q = new Date(data.scan_at).toLocaleString('pt-PT', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+      const nf = Number(data.scan_files || 0)
+      field('Diagnóstico electrónico', `Feito à entrada (${q})${data.scan_note ? ': ' + clean(data.scan_note) : ''}. Relatório arquivado${nf ? ` (${nf} ${nf === 1 ? 'ficheiro' : 'ficheiros'})` : ''}.`)
+    }
+    if (data.docs_status) field('Documentos do carro', data.docs_status === 'kept' ? 'Ficaram na oficina — a devolver na entrega' : data.docs_status === 'client' ? 'O cliente levou os documentos' : 'O carro não tem documentos')
     if (data.wants_old_parts != null) field('Peças antigas', data.wants_old_parts ? 'Cliente quer ficar com as peças substituídas' : 'Cliente dispensa as peças substituídas')
     y += 8
 
@@ -211,7 +218,8 @@ export async function generateEntryPdf(tenantId: string, joId: string): Promise<
         t.name as tenant_name, t.pdf_archive_folder, t.logo_url,
         t.nuit, t.phone, t.email, t.address,
         t.brand_primary_color as brand_primary,
-        u.full_name as received_by_name
+        u.full_name as received_by_name,
+        (select count(*)::int from jo_scan_files f where f.job_order_id = j.id) as scan_files
       from job_orders j
       join customers c on c.id = j.customer_id
       join vehicles v on v.id = j.vehicle_id

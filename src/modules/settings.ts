@@ -138,7 +138,7 @@ export async function settingsRoutes(app: FastifyInstance) {
   // ── DEFINIÇÕES DA OFICINA ───────────────────────────────────
   app.get('/settings/workshop', { preHandler: [guard('config:manage')] }, async (req: any) => {
     return withTenant(req.user.tid, async (tx) => {
-      const [t] = await tx`select name, nuit, phone, email, address, brand_primary_color, diag_authorization_on, allow_third_party_signer, stale_days, scan_required
+      const [t] = await tx`select name, nuit, phone, email, address, brand_primary_color, diag_authorization_on, allow_third_party_signer, stale_days, scan_required, labor_rate, quote_reminders
                            from tenants where id = ${req.user.tid}`
       return { workshop: t }
     })
@@ -151,6 +151,7 @@ export async function settingsRoutes(app: FastifyInstance) {
       email: z.string().trim().max(160).nullable().optional(), address: z.string().trim().max(300).nullable().optional(),
       brandColor: z.string().regex(/^#[0-9a-fA-F]{6}$/, 'Cor inválida'),
       diagAuthorizationOn: z.boolean(), allowThirdPartySigner: z.boolean(), staleDays: z.number().int().min(1).max(60).optional(), scanRequired: z.boolean().optional(),
+      laborRate: z.number().min(0).max(1_000_000).optional(), quoteReminders: z.array(z.string().trim().min(2).max(60)).max(12).optional(),
     }).safeParse(req.body)
     if (!p.success) return reply.code(400).send({ error: 'Confirma o nome da oficina e a cor.' })
     const d = p.data
@@ -159,7 +160,9 @@ export async function settingsRoutes(app: FastifyInstance) {
                address = ${d.address || null}, brand_primary_color = ${d.brandColor},
                diag_authorization_on = ${d.diagAuthorizationOn}, allow_third_party_signer = ${d.allowThirdPartySigner},
                stale_days = coalesce(${d.staleDays ?? null}, stale_days),
-               scan_required = coalesce(${d.scanRequired ?? null}, scan_required)
+               scan_required = coalesce(${d.scanRequired ?? null}, scan_required),
+               labor_rate = coalesce(${d.laborRate ?? null}, labor_rate),
+               quote_reminders = coalesce(${d.quoteReminders ?? null}, quote_reminders)
                where id = ${req.user.tid}`
       await audit(tx, req.user.tid, req.user.sub, 'settings.workshop', 'tenant', req.user.tid, { nome: d.name, cor: d.brandColor })
       return reply.send({ ok: true })

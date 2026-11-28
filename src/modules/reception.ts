@@ -52,6 +52,7 @@ const ReceptionSchema = z.object({
   batteryReference: z.string().optional(),                  // referência da bateria
   systemsCheck: z.record(z.enum(['ok','fail','untested'])).default({}),  // verificação de sistemas
   wantsOldParts: z.boolean().optional(),                    // quer as peças antigas
+  docsStatus: z.enum(['kept','client','none']).optional(),  // documentos do carro: ficaram connosco / cliente levou / não tem
   damageZones: z.array(z.object({
     id: z.string(),                 // liga à foto do dano (zone = 'damage-<id>')
     area: z.string(),               // ex: 'Porta esquerda', 'Jante diant. dir.'
@@ -104,6 +105,7 @@ const DraftSchema = z.object({
   batteryReference: z.string().optional(),
   systemsCheck: z.record(z.enum(['ok','fail','untested'])).default({}),
   wantsOldParts: z.boolean().optional(),
+  docsStatus: z.enum(['kept','client','none']).optional(),
   damageZones: z.array(z.object({
     id: z.string(), area: z.string(), note: z.string().optional(),
   })).default([]),
@@ -245,7 +247,7 @@ export async function receptionRoutes(app: FastifyInstance) {
               declared_valuables = ${d.declaredValuables},
               checklist = ${JSON.stringify(d.checklist)}, damage_zones = ${JSON.stringify(d.damageZones)},
               battery_reference = ${d.batteryReference || null}, systems_check = ${JSON.stringify(d.systemsCheck)},
-              wants_old_parts = ${d.wantsOldParts ?? null},
+              wants_old_parts = ${d.wantsOldParts ?? null}, docs_status = ${d.docsStatus ?? null},
               is_non_runner = ${d.isNonRunner},
               non_runner_accepted_at = ${d.isNonRunner ? new Date().toISOString() : null},
               entry_pending_reason = ${d.entryPendingReason || null},
@@ -274,7 +276,7 @@ export async function receptionRoutes(app: FastifyInstance) {
           tenant_id, business_unit_id, number, customer_id, vehicle_id,
           status, source, km_entry, fuel_level, reported_issues,
           declared_valuables, checklist, damage_zones,
-          battery_reference, systems_check, wants_old_parts,
+          battery_reference, systems_check, wants_old_parts, docs_status,
           intentions, service_description, priority, estimated_delivery,
           booking_date, received_by, offline_id, terms_version, terms_accepted_at,
           is_non_runner, non_runner_accepted_at, entry_pending_reason, client_presence, entry_type
@@ -283,7 +285,7 @@ export async function receptionRoutes(app: FastifyInstance) {
           'awaiting_diagnosis', ${d.source ?? 'walkin'}, ${d.kmEntry ?? null}, ${d.fuelLevel ?? null},
           ${d.reportedIssues || null}, ${d.declaredValuables ?? ''},
           ${JSON.stringify(d.checklist ?? {})}, ${JSON.stringify(d.damageZones ?? [])},
-          ${d.batteryReference || null}, ${JSON.stringify(d.systemsCheck ?? {})}, ${d.wantsOldParts ?? null},
+          ${d.batteryReference || null}, ${JSON.stringify(d.systemsCheck ?? {})}, ${d.wantsOldParts ?? null}, ${d.docsStatus ?? null},
           ${JSON.stringify(d.intentions ?? [])}, ${d.serviceDescription || null}, ${d.priority ?? 'normal'},
           ${d.estimatedDelivery || null}, ${d.bookingDate || null}, ${req.user.sub}, ${d.offlineId || null},
           ${d.termsVersion ?? null}, ${d.termsAcceptedAt ?? null},
@@ -353,7 +355,7 @@ export async function receptionRoutes(app: FastifyInstance) {
               declared_valuables = ${d.declaredValuables || ''},
               checklist = ${JSON.stringify(d.checklist)}, damage_zones = ${JSON.stringify(d.damageZones)},
               battery_reference = ${d.batteryReference || null}, systems_check = ${JSON.stringify(d.systemsCheck)},
-              wants_old_parts = ${d.wantsOldParts ?? null},
+              wants_old_parts = ${d.wantsOldParts ?? null}, docs_status = ${d.docsStatus ?? null},
               is_non_runner = ${d.isNonRunner ?? false},
               entry_pending_reason = ${d.entryPendingReason || null},
               client_presence = ${d.clientPresence || null},
@@ -369,14 +371,14 @@ export async function receptionRoutes(app: FastifyInstance) {
         insert into job_orders (
           tenant_id, business_unit_id, number, customer_id, vehicle_id, status, source,
           km_entry, fuel_level, declared_valuables, checklist, damage_zones,
-          battery_reference, systems_check, wants_old_parts,
+          battery_reference, systems_check, wants_old_parts, docs_status,
           is_non_runner, entry_pending_reason, client_presence,
           intentions, service_description, booking_date, draft_created_by, draft_created_at
         ) values (
           ${req.user.tid}, ${d.businessUnitId}, ${number}, ${customerId}, ${vehicleId}, 'draft', ${d.source},
           ${d.kmEntry ?? null}, ${d.fuelLevel ?? 4}, ${d.declaredValuables || ''},
           ${JSON.stringify(d.checklist)}, ${JSON.stringify(d.damageZones)},
-          ${d.batteryReference || null}, ${JSON.stringify(d.systemsCheck)}, ${d.wantsOldParts ?? null},
+          ${d.batteryReference || null}, ${JSON.stringify(d.systemsCheck)}, ${d.wantsOldParts ?? null}, ${d.docsStatus ?? null},
           ${d.isNonRunner ?? false}, ${d.entryPendingReason || null}, ${d.clientPresence || null},
           ${JSON.stringify(d.intentions)}, ${d.serviceDescription || null}, ${d.bookingDate || null},
           ${req.user.sub}, now()
