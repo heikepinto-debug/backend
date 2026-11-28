@@ -8,7 +8,7 @@
 // ============================================================
 import { FastifyInstance } from 'fastify'
 import { withTenant, can } from '../lib/core.js'
-import { quoteLinesTotal } from './quote.js'
+import { quoteLinesTotal, comIva } from './quote.js'
 
 export async function todayRoutes(app: FastifyInstance) {
   app.get('/today', async (req: any, reply) => {
@@ -72,7 +72,7 @@ export async function todayRoutes(app: FastifyInstance) {
                              where s.job_order_id = any(${ids}) and s.tenant_id = ${tid} and s.status <> 'not_done'),0)
                  + coalesce((select sum(coalesce(i.price,0)) from job_service_items i join job_services s on s.id = i.job_service_id
                              where s.job_order_id = any(${ids}) and s.tenant_id = ${tid} and s.status <> 'not_done'),0) as total`
-          total = Number(t?.total || 0) + await quoteLinesTotal(tx, tid, ids)
+          total = await comIva(tx, tid, Number(t?.total || 0) + await quoteLinesTotal(tx, tid, ids))
         }
         add('collect', lista, { total })
       }
@@ -156,7 +156,39 @@ export async function todayRoutes(app: FastifyInstance) {
         stale = { days: prazo, untreated, treated }
       }
 
-      return { inShop: cars.length, pipeline, needs, stale }
+      // ── NO PARQUE (v111) ───────────────────────────────────────
+      // A lista dos carros que estão na oficina, para abrir qualquer um
+      // com um toque. Sem valores: é visível a toda a equipa.
+      const [{ stale_days: prazoParado }] = await tx`select stale_days from tenants where id = ${tid}`
+      const meusIds = new Set(meus.map((r: any) => r.id))
+      const hojeMs = Date.now()
+      const carsOut = cars.map((r: any) => {
+        const days = Math.floor((hojeMs - new Date(r.last_move).getTime()) / 86400000)
+        return { ...mini(r), number: r.number, customer: r.customer, status: r.status, phase: fase(r),
+                 days, stale: days >= prazoParado, mine: meusIds.has(r.id) }
+      })
+
+      // ── MARCAÇÕES (v111) ───────────────────────────────────────
+      // As que já passaram e continuam por tratar, as de hoje e as dos
+      // próximos 7 dias — com ficha (rascunho) ou simples. Só para a recepção.
+      let bookings: any[] | null = null
+      if (can(perms, 'reception:create')) {
+        const fichas = await tx`
+          select jo.id, jo.booking_date, v.plate, v.brand, v.model, c.full_name as customer, c.phone
+          from job_orders jo left join vehicles v on v.id = jo.vehicle_id left join customers c on c.id = jo.customer_id
+          where jo.tenant_id = ${tid} and jo.status = 'draft' and jo.booking_date is not null
+            and coalesce(jo.booking_status, '') <> 'cancelled' and jo.booking_date < now() + interval '8 days'`
+        const simples = await tx`
+          select id, booking_date, plate, make as brand, model, customer_name as customer, customer_phone as phone
+          from quick_bookings
+          where tenant_id = ${tid} and status = 'pending' and (booking_date is null or booking_date < now() + interval '8 days')`
+        bookings = [
+          ...fichas.map((r: any) => ({ ...r, simple: false })),
+          ...simples.map((r: any) => ({ ...r, simple: true })),
+        ].sort((a: any, b: any) => (a.booking_date ? new Date(a.booking_date).getTime() : Infinity) - (b.booking_date ? new Date(b.booking_date).getTime() : Infinity))
+      }
+
+      return { inShop: cars.length, pipeline, needs, stale, cars: carsOut, bookings }
     })
   })
 }

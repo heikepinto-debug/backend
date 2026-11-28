@@ -327,7 +327,9 @@ export async function ppiRoutes(app: FastifyInstance) {
         const { data } = await supabase.storage.from(BUCKET).createSignedUrl(a.path, 3600)
         return { ...a, url: data?.signedUrl || null }
       }))
-      return reply.send({ ...insp, answers: withUrls, attachments: attsWithUrls })
+      const [regras] = await tx`select ppi_require_states, ppi_evidence from tenants where id = ${req.user.tid}`
+      return reply.send({ ...insp, answers: withUrls, attachments: attsWithUrls,
+        rules: { requireStates: !!regras?.ppi_require_states, evidence: regras?.ppi_evidence || 'none' } })
     })
   })
 
@@ -504,38 +506,50 @@ export async function ppiRoutes(app: FastifyInstance) {
       const [insp] = await tx`select id, level, fuel_type, drivetrain from ppi_inspections where id = ${id} and tenant_id = ${req.user.tid}`
       if (!insp) return reply.code(404).send({ error: 'Inspeção não encontrada' })
 
-      // Campos obrigatórios que se aplicam a este carro e nível.
-      const obrig = await tx`
-        select f.id, f.label, p.name as point_name, s.name as section_name,
-               p.min_level as p_level, s.min_level as s_level,
-               p.applies_fuel, p.applies_drivetrain
+      // O que falta para fechar (v112): obrigatórios, estados por responder
+      // e problemas sem prova — conforme as regras da oficina.
+      const [regras] = await tx`select ppi_require_states, ppi_evidence from tenants where id = ${req.user.tid}`
+      const campos = await tx`
+        select f.id, f.label, f.field_type, f.required, p.id as point_id, p.name as point_name, s.name as section_name,
+               p.min_level as p_level, s.min_level as s_level, p.applies_fuel, p.applies_drivetrain
         from ppi_fields f
         join ppi_points p on p.id = f.point_id
         join ppi_sections s on s.id = p.section_id
-        where f.tenant_id = ${req.user.tid} and f.required = true
-          and f.active = true and p.active = true and s.active = true`
+        where f.tenant_id = ${req.user.tid} and f.active = true and p.active = true and s.active = true
+        order by s.sort_order, p.sort_order, f.sort_order`
       const aplica = (lista: string[] | null, valor: string | null) =>
         !lista || lista.length === 0 || !valor || lista.includes(valor)
-      const exigidos = obrig.filter((f: any) =>
+      const doCarro = campos.filter((f: any) =>
         includesLevel(insp.level, f.s_level) && includesLevel(insp.level, f.p_level)
         && aplica(f.applies_fuel, insp.fuel_type)
         && aplica(f.applies_drivetrain, insp.drivetrain))
-
-      if (exigidos.length) {
-        const ids = exigidos.map((f: any) => f.id)
-        const preenchidos = await tx`
-          select field_id from ppi_answers
-          where inspection_id = ${id} and field_id = any(${ids})
-            and (value_path is not null or value_state is not null
-                 or value_number is not null or value_text is not null)`
-        const feitos = new Set(preenchidos.map((a: any) => a.field_id))
-        const faltam = exigidos.filter((f: any) => !feitos.has(f.id))
-        if (faltam.length) {
-          return reply.code(400).send({
-            error: 'Faltam itens obrigatórios',
-            missing: faltam.map((f: any) => ({ section: f.section_name, point: f.point_name, label: f.label })),
-          })
+      const resp = await tx`
+        select field_id, value_state, value_number, value_text, value_path from ppi_answers
+        where inspection_id = ${id} and field_id is not null`
+      const extras = await tx`select distinct field_id from ppi_attachments where inspection_id = ${id}`
+      const R = new Map<string, any>(resp.map((a: any) => [a.field_id, a] as [string, any]))
+      const comExtra = new Set(extras.map((a: any) => a.field_id))
+      const cheio = (f: any) => { const a = R.get(f.id); return !!(a && (a.value_path || a.value_state || a.value_number != null || (a.value_text || '').trim())) }
+      const faltam: any[] = []
+      const porPonto = new Map<string, any[]>()
+      for (const f of doCarro) { if (!porPonto.has(f.point_id)) porPonto.set(f.point_id, []); porPonto.get(f.point_id)!.push(f) }
+      const exigeProva = regras?.ppi_evidence === 'bad' ? ['mau'] : regras?.ppi_evidence === 'bad_fair' ? ['mau', 'aceitavel'] : []
+      for (const fs of porPonto.values()) {
+        for (const f of fs) {
+          if (f.required && !cheio(f)) faltam.push({ section: f.section_name, point: f.point_name, label: f.label, kind: 'required' })
+          else if (regras?.ppi_require_states && f.field_type === 'state' && !R.get(f.id)?.value_state)
+            faltam.push({ section: f.section_name, point: f.point_name, label: f.label, kind: 'state' })
         }
+        const problema = fs.some((f: any) => f.field_type === 'state' && exigeProva.includes(R.get(f.id)?.value_state))
+        const deProva = fs.filter((f: any) => ['photo', 'file', 'text'].includes(f.field_type))
+        if (problema && deProva.length && !deProva.some((f: any) => comExtra.has(f.id) || R.get(f.id)?.value_path || (R.get(f.id)?.value_text || '').trim()))
+          faltam.push({ section: fs[0].section_name, point: fs[0].point_name, label: 'Foto ou nota do problema', kind: 'evidence' })
+      }
+      if (faltam.length) {
+        return reply.code(400).send({
+          error: faltam.length === 1 ? 'Falta 1 item para fechar a inspeção' : `Faltam ${faltam.length} itens para fechar a inspeção`,
+          missing: faltam,
+        })
       }
 
       await tx`update ppi_inspections set status = 'done', done_at = now() where id = ${id} and tenant_id = ${req.user.tid}`

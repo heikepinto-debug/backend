@@ -7,7 +7,7 @@
 // ============================================================
 import { syncCarPaymentToLedger } from './ledger.js'
 import { loadDiag, queixasSemCausa } from './diag.js'
-import { quoteLinesTotal } from './quote.js'
+import { quoteLinesTotal, comIva } from './quote.js'
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { withTenant, audit, can, supabase, BUCKET } from '../lib/core.js'
@@ -485,6 +485,7 @@ export async function osRoutes(app: FastifyInstance) {
       for (const s of svcs) total += Number(s.price) || 0
       for (const it of items) total += Number(it.price) || 0
       total += await quoteLinesTotal(tx, req.user.tid, [joId])   // outras linhas do orçamento (consumíveis, diagnóstico…)
+      total = await comIva(tx, req.user.tid, total)               // o cliente paga com IVA
       const [jo] = await tx`select payment_status, paid_amount, paid_method, paid_at from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
       return { total, paymentStatus: jo?.payment_status || 'unpaid', paidAmount: jo?.paid_amount ?? null, paidMethod: jo?.paid_method ?? null, paidAt: jo?.paid_at ?? null }
     })

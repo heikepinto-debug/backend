@@ -29,7 +29,7 @@ const VIAS = ['WhatsApp', 'Telefone', 'Presencial', 'Email', 'Outro']
 // Monta o orçamento vivo de um carro: serviços (mão-de-obra), peças, outras
 // linhas, total, e o que ainda falta para poder ser enviado.
 export async function buildQuote(tx: any, tid: string, joId: string) {
-  const [t] = await tx`select labor_rate, quote_reminders from tenants where id = ${tid}`
+  const [t] = await tx`select labor_rate, quote_reminders, vat_rate from tenants where id = ${tid}`
   const services = await tx`
     select s.id, s.type_name, s.price, s.labor_hours, s.labor_rate, s.status, s.cause_id, s.outsourced
     from job_services s where s.job_order_id = ${joId} and s.tenant_id = ${tid} and s.status <> 'not_done' order by s.created_at`
@@ -52,7 +52,9 @@ export async function buildQuote(tx: any, tid: string, joId: string) {
   for (const s of services as any[]) total += Number(s.price) || 0
   for (const i of items as any[]) total += Number(i.price) || 0
   for (const l of lines as any[]) if (!l.skipped) total += Number(l.amount) || 0
-  return { laborRate: Number(t?.labor_rate || 0), reminders, services, items, lines, pending, total: n2(total) }
+  // Os preços dão-se sempre sem IVA; o IVA soma-se no fim (taxa da oficina).
+  const vatRate = Number(t?.vat_rate || 0), subtotal = n2(total), vat = n2(subtotal * vatRate / 100)
+  return { laborRate: Number(t?.labor_rate || 0), reminders, services, items, lines, pending, subtotal, vatRate, vat, total: n2(subtotal + vat) }
 }
 
 // Soma das outras linhas do orçamento (para o total a cobrar).
@@ -60,6 +62,12 @@ export async function quoteLinesTotal(tx: any, tid: string, joIds: string[]): Pr
   if (!joIds.length) return 0
   const [r] = await tx`select coalesce(sum(amount), 0) as t from job_quote_lines where tenant_id = ${tid} and job_order_id = any(${joIds}) and skipped = false`
   return Number(r?.t || 0)
+}
+
+// Junta o IVA da oficina a um valor sem IVA (para o total a cobrar).
+export async function comIva(tx: any, tid: string, semIva: number): Promise<number> {
+  const [t] = await tx`select vat_rate from tenants where id = ${tid}`
+  return n2(semIva * (1 + Number(t?.vat_rate || 0) / 100))
 }
 
 const joDe = (tx: any, tid: string, joId: string) => tx`select id, number, status from job_orders where id = ${joId} and tenant_id = ${tid}`
@@ -171,7 +179,7 @@ export async function quoteRoutes(app: FastifyInstance) {
       const q = await buildQuote(tx, req.user.tid, joId)
       if (q.pending.length) return reply.code(400).send({ error: 'O orçamento ainda não está completo.', pending: q.pending })
       const [{ v }] = await tx`select coalesce(max(version), 0) + 1 as v from job_quotes where job_order_id = ${joId} and tenant_id = ${req.user.tid}`
-      const snapshot = { laborRate: q.laborRate, services: q.services, items: q.items, lines: q.lines }
+      const snapshot = { laborRate: q.laborRate, services: q.services, items: q.items, lines: q.lines, subtotal: q.subtotal, vatRate: q.vatRate, vat: q.vat }
       await tx`insert into job_quotes (tenant_id, job_order_id, version, status, total, snapshot, sent_by)
                values (${req.user.tid}, ${joId}, ${v}, 'sent', ${q.total}, ${JSON.stringify(snapshot)}::jsonb, ${req.user.sub})`
       await tx`update job_orders set status = 'quote_sent', updated_at = now() where id = ${joId} and tenant_id = ${req.user.tid}`
@@ -316,7 +324,11 @@ function quotePdf(d: any): Promise<Buffer> {
       const outras = (d.lines || []).filter((l: any) => !l.skipped && l.amount != null)
       if (outras.length) { y += 2; for (const l of outras) linha(l.label, mt(l.amount)) }
       y += 6; doc.moveTo(M, y).lineTo(R, y).strokeColor('#14181F').lineWidth(1.2).stroke(); y += 10
-      doc.font('Helvetica-Bold').fontSize(13).fillColor('#14181F').text('Total', M, y).text(mt(d.total), R - 200, y, { width: 200, align: 'right' })
+      if (d.vatRate) {
+        doc.font('Helvetica').fontSize(10.5).fillColor('#14181F').text('Subtotal (sem IVA)', M, y).text(mt(d.subtotal), R - 200, y, { width: 200, align: 'right' }); y += 17
+        doc.text(`IVA (${Number(d.vatRate).toLocaleString('pt-PT')}%)`, M, y).text(mt(d.vat), R - 200, y, { width: 200, align: 'right' }); y += 20
+      }
+      doc.font('Helvetica-Bold').fontSize(13).fillColor('#14181F').text(d.vatRate ? 'Total com IVA' : 'Total', M, y).text(mt(d.total), R - 200, y, { width: 200, align: 'right' })
       y += 30
       doc.font('Helvetica').fontSize(8.5).fillColor('#666').text(clean('Valores em meticais. Trabalhos ou peças adicionais que venham a ser necessários são orçamentados à parte e só avançam com a sua aprovação.'), M, y, { width: R - M })
       doc.end()
