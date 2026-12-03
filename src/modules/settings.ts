@@ -288,12 +288,81 @@ export async function settingsRoutes(app: FastifyInstance) {
     })
   })
 
+  // ── DEPARTAMENTOS: regras para as Contas do mês (só o dono) ──
+  // · «passa X% da receita a outro departamento» — quando a equipa de um
+  //   trabalha para o outro;
+  // · «comissão sobre o lucro» — a app faz a conta em Contas do mês.
+  // São dados de gestão: nunca saem nas rotas que a equipa usa.
+  app.get('/settings/departments', { preHandler: [guard('pricing:manage')] }, async (req: any) => {
+    return withTenant(req.user.tid, async (tx) => {
+      const rows = await tx`
+        select id, name, slug, share_out_percent, share_out_to, share_out_base, commission_percent
+        from departments where tenant_id = ${req.user.tid} and active = true order by sort_order, name`
+      const [t] = await tx`select owner_entries_confirmed from tenants where id = ${req.user.tid}`
+      return { departments: rows.map((d: any) => ({ id: d.id, name: d.name, slug: d.slug,
+        shareOutPercent: d.share_out_percent == null ? null : Number(d.share_out_percent), shareOutTo: d.share_out_to,
+        shareOutBase: d.share_out_base === 'revenue' ? 'revenue' : 'profit',
+        commissionPercent: d.commission_percent == null ? null : Number(d.commission_percent) })),
+        // os lançamentos feitos pelo dono ficam logo confirmados?
+        ownerEntriesConfirmed: t?.owner_entries_confirmed !== false }
+    })
+  })
+
+  // Opções das contas (só o dono). Hoje: se os lançamentos do dono ficam logo confirmados.
+  app.put('/settings/ledger-options', { preHandler: [guard('pricing:manage')] }, async (req: any, reply) => {
+    const p = z.object({ ownerEntriesConfirmed: z.boolean() }).safeParse(req.body)
+    if (!p.success) return reply.code(400).send({ error: 'Dados inválidos' })
+    return withTenant(req.user.tid, async (tx) => {
+      await tx`update tenants set owner_entries_confirmed = ${p.data.ownerEntriesConfirmed} where id = ${req.user.tid}`
+      await audit(tx, req.user.tid, req.user.sub, 'settings.ledger_options', 'tenant', req.user.tid, { ownerEntriesConfirmed: p.data.ownerEntriesConfirmed })
+      return reply.send({ ok: true })
+    })
+  })
+
+  app.put('/settings/departments', { preHandler: [guard('pricing:manage')] }, async (req: any, reply) => {
+    const pct = z.number().min(0).max(100).nullable()
+    const p = z.object({ departments: z.array(z.object({
+      id: z.string().uuid(), shareOutPercent: pct, shareOutTo: z.string().uuid().nullable(), commissionPercent: pct,
+      shareOutBase: z.enum(['profit', 'revenue']).optional(),      // sobre o quê é a percentagem que passa (por omissão, fica como estava)
+    })).min(1).max(50) }).safeParse(req.body)
+    if (!p.success) return reply.code(400).send({ error: 'As percentagens vão de 0 a 100.' })
+    return withTenant(req.user.tid, async (tx) => {
+      const atuais = await tx`select id, name from departments where tenant_id = ${req.user.tid} and active = true`
+      const nome = (id: string) => atuais.find((d: any) => d.id === id)?.name
+      // 0 ou vazio = sem regra (o destino, sem percentagem, não conta). Com percentagem, tem de haver destino.
+      const lista = p.data.departments.map(d => ({ id: d.id, pct: d.shareOutPercent || null, to: d.shareOutPercent ? d.shareOutTo : null, com: d.commissionPercent || null, base: d.shareOutBase ?? null }))
+      for (const d of lista) {
+        if (!nome(d.id)) return reply.code(404).send({ error: 'Departamento não encontrado' })
+        if (d.pct && !d.to) return reply.code(400).send({ error: `Escolhe o departamento que recebe a parte de ${nome(d.id)}.` })
+        if (d.to && d.to === d.id) return reply.code(400).send({ error: 'Um departamento não passa receita a si próprio.' })
+        if (d.to && !nome(d.to)) return reply.code(400).send({ error: 'O departamento que recebe não existe nesta oficina.' })
+      }
+      if (new Set(lista.map(d => d.id)).size !== lista.length) return reply.code(400).send({ error: 'Departamento repetido.' })
+      // Dois departamentos a passarem um ao outro anulam-se: quase de certeza é engano.
+      const destino = new Map<string, string | null>()
+      const guardados = await tx`select id, share_out_to from departments where tenant_id = ${req.user.tid} and active = true`
+      for (const g of guardados) destino.set(g.id, g.share_out_to)
+      for (const d of lista) destino.set(d.id, d.to)
+      for (const [a, b] of destino) {
+        if (b && destino.get(b) === a) return reply.code(400).send({ error: `${nome(a)} e ${nome(b)} não podem passar receita um ao outro.` })
+      }
+      for (const d of lista) {
+        await tx`update departments set share_out_percent = ${d.pct}, share_out_to = ${d.to}, commission_percent = ${d.com},
+                   share_out_base = coalesce(${d.base}, share_out_base)
+                 where id = ${d.id} and tenant_id = ${req.user.tid}`
+      }
+      await audit(tx, req.user.tid, req.user.sub, 'settings.departments', 'tenant', req.user.tid,
+        { regras: lista.map(d => ({ id: d.id, passa: d.pct, para: d.to, sobre: d.base, comissao: d.com })) })
+      return reply.send({ ok: true })
+    })
+  })
+
   // ── CATEGORIAS DE LANÇAMENTO ────────────────────────────────
   app.get('/settings/categories', { preHandler: [guard('pricing:manage')] }, async (req: any) => {
     return withTenant(req.user.tid, async (tx) => {
       const rows = await tx`
         select c.id, c.flow, c.group_name, c.name, c.nature, c.active, c.team_visible,
-               (select count(*)::int from ledger_entries le where le.category_id = c.id) as uses
+               (select count(*)::int from ledger_entries le where le.category_id = c.id or c.id = any(le.extra_category_ids)) as uses
         from ledger_categories c where c.tenant_id = ${req.user.tid} order by c.flow, c.sort_order, c.name`
       return { categories: rows }
     })

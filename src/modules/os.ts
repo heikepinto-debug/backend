@@ -528,7 +528,8 @@ export async function osRoutes(app: FastifyInstance) {
       await tx`update job_orders set payment_status = 'paid', paid_amount = ${d.amount}, paid_method = ${d.method ?? null},
         paid_at = case when ${dia}::date is null or ${dia}::date >= current_date then now() else ${dia}::date + time '12:00' end,
         paid_by = ${req.user.sub} where id = ${joId} and tenant_id = ${req.user.tid}`
-      await syncCarPaymentToLedger(tx, req.user.tid, joId, req.user.sub, d.amount, d.method ?? null, { paidOn: dia, vatIncluded: d.vatIncluded })
+      await syncCarPaymentToLedger(tx, req.user.tid, joId, req.user.sub, d.amount, d.method ?? null,
+        { paidOn: dia, vatIncluded: d.vatIncluded, byOwner: can(req.user.perms, 'pricing:manage') })
       await audit(tx, req.user.tid, req.user.sub, 'os.paid', 'job_order', joId, { amount: d.amount, method: d.method, paidOn: dia, vatIncluded: d.vatIncluded ?? null })
       return reply.send({ ok: true })
     })
