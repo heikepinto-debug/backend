@@ -24,8 +24,10 @@ export async function qcRoutes(app: FastifyInstance) {
   app.get('/os/:joId/qc', { preHandler: [guard('reception:read')] }, async (req: any, reply) => {
     const { joId } = req.params
     return withTenant(req.user.tid, async (tx) => {
-      const [jo] = await tx`select id, status, wants_old_parts, docs_status from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
+      const [jo] = await tx`select id, status, wants_old_parts, docs_status, km_entry from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
       if (!jo) return reply.code(404).send({ error: 'OS não encontrada' })
+      // Para o ecrã da entrega: os km com que o carro entrou e a garantia que a oficina dá.
+      const [g] = await tx`select warranty_labor_days, warranty_labor_km, warranty_parts_months from tenants where id = ${req.user.tid}`
 
       // Abre o QC se ainda não existir.
       let [check] = await tx`select id, status, reject_reason, approved_at, approved_by from qc_checks where job_order_id = ${joId} and tenant_id = ${req.user.tid}`
@@ -46,6 +48,8 @@ export async function qcRoutes(app: FastifyInstance) {
       return {
         check: { ...check, approved_by_name: approver?.full_name || null },
         wantsOldParts: !!jo?.wants_old_parts,
+        kmEntry: jo.km_entry ?? null,
+        warranty: { laborDays: g?.warranty_labor_days ?? null, laborKm: g?.warranty_labor_km ?? null, partsMonths: g?.warranty_parts_months ?? null },
         // um item condicional torna-se obrigatório se o cliente pediu as peças
         items: items.map((it: any) => ({
           ...it,

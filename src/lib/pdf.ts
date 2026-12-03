@@ -228,9 +228,12 @@ export async function generateEntryPdf(tenantId: string, joId: string): Promise<
       where j.id = ${joId}`
     if (!jo) throw new Error('JO não encontrada')
 
+    // O texto que o cliente assinou: os termos GERAIS dessa versão (há outros tipos com a
+    // mesma numeração) e nunca um rascunho.
     const [terms] = await tx`
       select content, version from terms_versions
-      where version = ${jo.terms_version} limit 1`
+      where version = ${jo.terms_version} and kind = 'geral'
+      order by (activated_at is null), created_at desc limit 1`
     jo.terms_content = terms?.content || ''
 
     // assinatura

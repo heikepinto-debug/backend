@@ -158,10 +158,20 @@ export async function receptionRoutes(app: FastifyInstance) {
     async (req: any) => {
       const { customerId } = req.params
       return withTenant(req.user.tid, async (tx) => {
+        // Com a última entrega de cada carro e a garantia que ficou registada nela:
+        // é o que deixa avisar, logo na entrada, se o carro volta dentro da garantia.
         const rows = await tx`
           select v.id, v.plate, v.brand, v.model, v.year, v.color,
-            (select max(jo.received_at) from job_orders jo where jo.vehicle_id = v.id) as last_visit
+            (select max(jo.received_at) from job_orders jo where jo.vehicle_id = v.id) as last_visit,
+            lv.id as last_jo_id, lv.number as last_number, lv.delivered_at as last_delivered_at,
+            lv.warranty_until::text as warranty_until, lv.warranty_km_until
           from vehicles v
+          left join lateral (
+            select jo.id, jo.number, jo.delivered_at, jo.warranty_until, jo.warranty_km_until
+            from job_orders jo
+            where jo.vehicle_id = v.id and jo.tenant_id = ${req.user.tid} and jo.status = 'delivered' and jo.delivered_at is not null
+            order by jo.delivered_at desc limit 1
+          ) lv on true
           where v.customer_id = ${customerId}
           order by last_visit desc nulls last`
         return { data: rows }
@@ -428,13 +438,21 @@ export async function receptionRoutes(app: FastifyInstance) {
     const body = z.object({
       signatureBase64: z.string().min(100).nullable().optional(),  // opcional
       receiverName: z.string().max(160).nullable().optional(),     // quem levantou, se não o dono
+      kmExit: z.number().int().min(0).max(3_000_000).nullable().optional(),   // quilómetros à saída (a garantia conta daqui)
+      today: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),            // o dia de hoje no relógio da oficina
     }).safeParse(req.body || {})
-    if (!body.success) return reply.code(400).send({ error: 'Dados inválidos' })
+    if (!body.success) return reply.code(400).send({ error: 'Dados inválidos. Confirma os quilómetros.' })
+    // O dia da entrega é o da oficina (o servidor conta em UTC); aceita-se um dia de diferença, não mais.
+    const agoraUtc = new Date().toISOString().slice(0, 10)
+    const perto = (dia: string) => Math.abs(Date.parse(dia) - Date.parse(agoraUtc)) <= 86400000
+    const dia = body.data.today && perto(body.data.today) ? body.data.today : agoraUtc
 
     // Barreira: QC aprovado é obrigatório.
     const bloqueio = await withTenant(req.user.tid, async (tx) => {
       const [jo] = await tx`select status from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
       if (!jo) return { code: 404, error: 'Entrada não encontrada' }
+      // Entregar duas vezes mudaria a data da entrega e, com ela, a garantia.
+      if (jo.status === 'delivered') return { code: 409, error: 'Este carro já foi entregue.' }
       const [qc] = await tx`select status from qc_checks where job_order_id = ${joId} and tenant_id = ${req.user.tid}`
       if (!qc || qc.status !== 'approved') return { code: 409, error: 'Não pode entregar sem o controlo de qualidade aprovado.', needsQc: true }
       return null
@@ -451,17 +469,31 @@ export async function receptionRoutes(app: FastifyInstance) {
     }
 
     return withTenant(req.user.tid, async (tx) => {
-      await tx`update job_orders set
+      // Garantia: fica gravada na entrega, com os prazos que a oficina tem hoje.
+      // Mão-de-obra: N dias ou N km depois da entrega, o que vier primeiro.
+      const [cfg] = await tx`select warranty_labor_days as d, warranty_labor_km as k, warranty_parts_months as m from tenants where id = ${req.user.tid}`
+      const [atual] = await tx`select km_entry from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
+      const kmExit = body.data.kmExit ?? null
+      const kmBase = kmExit ?? (atual?.km_entry ?? null)
+      const dias = Number(cfg?.d) > 0 ? Number(cfg.d) : null
+      const kms = dias && Number(cfg?.k) > 0 ? Number(cfg.k) : null
+      const meses = Number(cfg?.m) > 0 ? Number(cfg.m) : null
+      const [w] = await tx`update job_orders set
         status = 'delivered',
         delivered_at = now(),
         delivered_by = ${req.user.sub},
         delivery_signature_url = ${sigPath},
         delivery_receiver_name = ${body.data.receiverName ?? null},
+        km_exit = ${kmExit},
+        warranty_until = ${dias}::int + ${dia}::date,
+        warranty_km_until = ${kms != null && kmBase != null ? kmBase + kms : null},
+        warranty_parts_until = (${dia}::date + make_interval(months => ${meses}::int))::date,
         updated_at = now()
-        where id = ${joId}`
+        where id = ${joId}
+        returning warranty_until::text as until, warranty_km_until as km_until, warranty_parts_until::text as parts_until`
       await audit(tx, req.user.tid, req.user.sub, 'reception.deliver', 'job_order', joId,
-        { comAssinatura: !!sigPath, receiver: body.data.receiverName ?? null })
-      return reply.send({ ok: true })
+        { comAssinatura: !!sigPath, receiver: body.data.receiverName ?? null, kmExit, garantiaAte: w?.until ?? null, garantiaKm: w?.km_until ?? null })
+      return reply.send({ ok: true, warranty: { until: w?.until ?? null, kmUntil: w?.km_until ?? null, partsUntil: w?.parts_until ?? null } })
     })
   })
 
@@ -936,7 +968,8 @@ export async function receptionRoutes(app: FastifyInstance) {
       // quem abre um carro passa a ver o que já lá foi feito, sem procurar.
       const historico = await tx`
         select h.id, h.number, h.status, h.received_at, h.km_entry, h.intentions,
-               h.os_opened_at, h.signed_at
+               h.os_opened_at, h.signed_at,
+               h.delivered_at, h.km_exit, h.warranty_until::text as warranty_until, h.warranty_km_until
         from job_orders h
         where h.tenant_id = ${req.user.tid}
           and h.vehicle_id = ${jo.vehicle_id}
@@ -1006,7 +1039,9 @@ export async function receptionRoutes(app: FastifyInstance) {
         from terms_versions
         where active and kind = 'geral'
         order by created_at desc limit 1`
-      return t || null
+      if (!t) return null
+      const [g] = await tx`select warranty_labor_days, warranty_labor_km, warranty_parts_months from tenants where id = ${req.user.tid}`
+      return { ...t, warranty: { laborDays: g?.warranty_labor_days ?? null, laborKm: g?.warranty_labor_km ?? null, partsMonths: g?.warranty_parts_months ?? null } }
     })
   })
 

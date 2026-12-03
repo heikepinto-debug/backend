@@ -8,7 +8,7 @@
 // ============================================================
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
-import { withTenant, audit, can, supabase, BUCKET } from '../lib/core.js'
+import { sql, withTenant, audit, can, supabase, BUCKET } from '../lib/core.js'
 import { generatePpiReport } from '../lib/pdf.js'
 
 function guard(perm: string) {
@@ -23,6 +23,18 @@ function guard(perm: string) {
 const LEVEL_RANK: Record<string, number> = { basic: 1, standard: 2, premium: 3 }
 const includesLevel = (chosen: string, min: string) =>
   (LEVEL_RANK[chosen] || 1) >= (LEVEL_RANK[min] || 1)
+
+// URLs assinadas para muitos ficheiros num só pedido ao Storage. O relatório
+// do cliente pode ter dezenas de fotos — um pedido por foto tornava-o lento.
+async function signMany(paths: (string | null | undefined)[], seconds = 21600): Promise<Map<string, string>> {
+  const out = new Map<string, string>()
+  const uniq = [...new Set(paths.filter(Boolean) as string[])]
+  for (let i = 0; i < uniq.length; i += 100) {
+    const { data } = await supabase.storage.from(BUCKET).createSignedUrls(uniq.slice(i, i + 100), seconds)
+    for (const d of (data || []) as any[]) if (d?.signedUrl && d.path) out.set(d.path, d.signedUrl)
+  }
+  return out
+}
 
 // Monta os dados do relatório (modelo + respostas) para uma inspeção.
 // Partilhado pelo endpoint /report e pela geração de PDF.
@@ -88,29 +100,30 @@ export async function ppiRoutes(app: FastifyInstance) {
   // Acesso por token aleatório. Verifica expiração. Devolve APENAS
   // dados seguros: estado do carro e fotos — NUNCA dados pessoais
   // do cliente (nome, telefone). É um link partilhável.
+  // O token aleatório é a credencial. Resolve token → inspeção com a ligação
+  // directa (sem RLS, só para este passo); tudo o resto corre dentro do tenant.
+  const porToken = async (token: string): Promise<{ erro: 404 | 410 | null; insp: any }> => {
+    if (!token || token.length < 16 || token.length > 200) return { erro: 404, insp: null }
+    const [row] = await sql`
+      select id, tenant_id, level, status, done_at, started_at, share_expires_at, job_order_id,
+             fuel_type, drivetrain, gearbox, summary_note, repair_requested_at, repair_lead_id
+      from ppi_inspections where share_token = ${token}`
+    if (!row) return { erro: 404, insp: null }
+    if (!row.share_expires_at || new Date(row.share_expires_at) < new Date()) return { erro: 410, insp: null }
+    return { erro: null, insp: row }
+  }
+
   app.get('/public/ppi/:token', async (req: any, reply) => {
-    const { token } = req.params
-    if (!token || token.length < 16) return reply.code(404).send({ error: 'Link inválido' })
-    // Descobrir a inspeção pelo token. As tabelas têm RLS por tenant,
-    // por isso usamos o cliente service-role (ignora RLS) só para
-    // resolver token → tenant. O token aleatório é a credencial.
-    const { data: inspRow } = await supabase
-      .from('ppi_inspections')
-      .select('id, tenant_id, level, status, done_at, started_at, share_expires_at, job_order_id')
-      .eq('share_token', token)
-      .maybeSingle()
-    if (!inspRow) return reply.code(404).send({ error: 'Relatório não encontrado' })
-    if (!inspRow.share_expires_at || new Date(inspRow.share_expires_at) < new Date())
-      return reply.code(410).send({ error: 'Este link expirou', expired: true })
+    const r = await porToken(req.params.token)
+    if (r.erro === 404) return reply.code(404).send({ error: 'Relatório não encontrado' })
+    if (r.erro === 410) return reply.code(410).send({ error: 'Este link expirou', expired: true })
+    const insp: any = r.insp
 
-    // Já com o tenant conhecido, o resto corre dentro do tenant (RLS ok).
-    const insp: any = inspRow
-
-    // Montar a árvore de resultados (dentro do tenant, para o RLS).
     return withTenant(insp.tenant_id, async (tx) => {
       const [extra] = await tx`
         select v.plate, v.brand, v.model, v.year, jo.km_entry,
-               t.name as tenant_name, t.brand_primary_color as brand_primary, t.logo_url
+               t.name as tenant_name, t.brand_primary_color as brand_primary, t.logo_url,
+               t.phone as tenant_phone, t.address as tenant_address
         from job_orders jo
         join vehicles v on v.id = jo.vehicle_id
         join tenants t on t.id = jo.tenant_id
@@ -121,49 +134,88 @@ export async function ppiRoutes(app: FastifyInstance) {
       const fields = await tx`select id, point_id, label, field_type, unit, sort_order from ppi_fields where tenant_id = ${insp.tenant_id} and active = true order by sort_order, label`
       const answers = await tx`select field_id, point_id, custom_label, value_state, value_number, value_text, value_path from ppi_answers where inspection_id = ${insp.id}`
       const extraAtts = await tx`select field_id, path from ppi_attachments where inspection_id = ${insp.id} order by sort_order`
+      const urls = await signMany([...answers.map((a: any) => a.value_path), ...extraAtts.map((a: any) => a.path)])
       const extrasByField: Record<string, string[]> = {}
-      for (const a of extraAtts) { if (a.field_id) (extrasByField[a.field_id] ||= []).push(a.path) }
+      for (const a of extraAtts) { const u = urls.get(a.path); if (a.field_id && u) (extrasByField[a.field_id] ||= []).push(u) }
       const ansByField: Record<string, any> = {}
       const openByPoint: Record<string, any[]> = {}
       for (const a of answers) { if (a.field_id) ansByField[a.field_id] = a; else if (a.point_id) (openByPoint[a.point_id] ||= []).push(a) }
-      const signUrl = async (p: string | null) => {
-        if (!p) return null
-        const { data } = await supabase.storage.from(BUCKET).createSignedUrl(p, 3600)
-        return data?.signedUrl || null
-      }
+      // O estado de um ponto é o pior dos seus estados (um «Mau» manda).
+      const ORDEM = ['mau', 'aceitavel', 'bom', 'na']
       const tree = []
       for (const s of sections) {
         const pts = []
         for (const p of points.filter((x: any) => x.section_id === s.id)) {
           const respostas = []
-          let tem = false
+          const estados: string[] = []
           for (const f of fields.filter((x: any) => x.point_id === p.id)) {
             const a = ansByField[f.id]
-            const ok = a && (a.value_state || a.value_number != null || a.value_text || a.value_path)
-            if (ok) tem = true
+            const extras = extrasByField[f.id] || []
+            const texto = (a?.value_text || '').trim()
+            if (!(a?.value_state || a?.value_number != null || texto || a?.value_path || extras.length)) continue
+            if (f.field_type === 'state' && a?.value_state) estados.push(a.value_state)
             respostas.push({ label: f.label, type: f.field_type, unit: f.unit,
-              state: a?.value_state ?? null, number: a?.value_number ?? null, text: a?.value_text ?? null,
-              url: a?.value_path ? await signUrl(a.value_path) : null,
-            extras: await Promise.all((extrasByField[f.id] || []).map((pp: string) => signUrl(pp))) })
+              state: a?.value_state ?? null, number: a?.value_number ?? null, text: texto || null,
+              url: a?.value_path ? (urls.get(a.value_path) || null) : null, extras })
           }
           for (const o of (openByPoint[p.id] || [])) {
-            tem = true
+            if (o.value_state) estados.push(o.value_state)
             respostas.push({ label: o.custom_label || 'Nota', type: 'open', unit: null,
-              state: o.value_state ?? null, number: o.value_number ?? null, text: o.value_text ?? null,
-              url: o.value_path ? await signUrl(o.value_path) : null })
+              state: o.value_state ?? null, number: o.value_number ?? null, text: (o.value_text || '').trim() || null,
+              url: o.value_path ? (urls.get(o.value_path) || null) : null, extras: [] })
           }
-          if (tem) pts.push({ name: p.name, respostas })
+          if (respostas.length) pts.push({ id: p.id, name: p.name, state: ORDEM.find(v => estados.includes(v)) || null, respostas })
         }
-        if (pts.length) tree.push({ name: s.name, points: pts })
+        if (pts.length) tree.push({ id: s.id, name: s.name, points: pts })
       }
       // Só dados seguros — nada de cliente.
       return reply.send({
-        vehicle: { plate: insp.plate, brand: insp.brand, model: insp.model, year: insp.year, km: insp.km_entry },
+        vehicle: { plate: insp.plate, brand: insp.brand, model: insp.model, year: insp.year, km: insp.km_entry,
+                   fuel: insp.fuel_type, drivetrain: insp.drivetrain, gearbox: insp.gearbox },
         level: insp.level, status: insp.status,
         date: insp.done_at || insp.started_at,
-        tenant: { name: insp.tenant_name, brand: insp.brand_primary, logo: insp.logo_url },
+        expiresAt: insp.share_expires_at,
+        tenant: { name: insp.tenant_name, brand: insp.brand_primary, logo: insp.logo_url, phone: insp.tenant_phone, address: insp.tenant_address },
+        summary: insp.summary_note || null,
+        repairRequestedAt: insp.repair_requested_at || null,
         sections: tree,
       })
+    })
+  })
+
+  // ── Pedido de reparação a partir do relatório (SEM autenticação) ──
+  // O PPI não se transforma sozinho em trabalho: o cliente pode PEDIR e a
+  // oficina decide. O pedido entra nas Marcações como marcação simples
+  // (o fluxo que já existe). Um pedido por inspeção: repetir actualiza-o.
+  app.post('/public/ppi/:token/repair-request', { config: { rateLimit: { max: 6, timeWindow: '10 minutes' } } }, async (req: any, reply) => {
+    const r = await porToken(req.params.token)
+    if (r.erro === 404) return reply.code(404).send({ error: 'Relatório não encontrado' })
+    if (r.erro === 410) return reply.code(410).send({ error: 'Este link expirou', expired: true })
+    const b = z.object({
+      name: z.string().trim().min(2).max(120),
+      phone: z.string().trim().min(6).max(30).regex(/\d{6,}/),
+      note: z.string().trim().max(500).nullable().optional(),
+    }).safeParse({ ...(req.body || {}), phone: String((req.body || {}).phone || '').replace(/[^\d+]/g, '') })
+    if (!b.success) return reply.code(400).send({ error: 'Escreva o seu nome e um telefone para a oficina lhe ligar.' })
+    const insp: any = r.insp
+    return withTenant(insp.tenant_id, async (tx) => {
+      const [car] = await tx`select v.plate, v.brand, v.model from job_orders jo join vehicles v on v.id = jo.vehicle_id where jo.id = ${insp.job_order_id}`
+      const nota = 'Pedido pelo relatório do PPI: quer reparar na oficina os problemas encontrados.' + (b.data.note ? ` Mensagem: ${b.data.note}` : '')
+      let leadId: string | null = insp.repair_lead_id
+      const [aberto] = leadId ? await tx`select id from quick_bookings where id = ${leadId} and tenant_id = ${insp.tenant_id} and status = 'pending'` : []
+      if (aberto) {
+        await tx`update quick_bookings set customer_name = ${b.data.name}, customer_phone = ${b.data.phone}, note = ${nota}, updated_at = now()
+                 where id = ${aberto.id} and tenant_id = ${insp.tenant_id}`
+      } else {
+        const [novo] = await tx`
+          insert into quick_bookings (tenant_id, customer_name, customer_phone, make, model, plate, note, status)
+          values (${insp.tenant_id}, ${b.data.name}, ${b.data.phone}, ${car?.brand ?? null}, ${car?.model ?? null}, ${car?.plate ?? null}, ${nota}, 'pending')
+          returning id`
+        leadId = novo.id
+      }
+      await tx`update ppi_inspections set repair_requested_at = now(), repair_lead_id = ${leadId} where id = ${insp.id} and tenant_id = ${insp.tenant_id}`
+      await audit(tx, insp.tenant_id, null, 'ppi.repair_request', 'ppi_inspection', insp.id, { lead: leadId })
+      return reply.send({ ok: true })
     })
   })
 
@@ -302,6 +354,7 @@ export async function ppiRoutes(app: FastifyInstance) {
         select i.id, i.job_order_id, i.level, i.status, i.started_at, i.done_at,
                i.share_token, i.share_expires_at,
                i.fuel_type, i.drivetrain, i.gearbox, i.characterised_at,
+               i.summary_note, i.repair_requested_at,
                jo.number as jo_number, v.plate, v.brand, v.model, c.full_name as customer_name
         from ppi_inspections i
         join job_orders jo on jo.id = i.job_order_id
@@ -427,6 +480,18 @@ export async function ppiRoutes(app: FastifyInstance) {
     const { id, attId } = req.params
     return withTenant(req.user.tid, async (tx) => {
       await tx`delete from ppi_attachments where id = ${attId} and inspection_id = ${id} and tenant_id = ${req.user.tid}`
+      return reply.send({ ok: true })
+    })
+  })
+
+  // ── Resumo para o cliente (aparece no topo do relatório) ────
+  app.put('/ppi/:id/summary', { preHandler: [guard('reception:read')] }, async (req: any, reply) => {
+    const b = z.object({ text: z.string().max(1500).nullable() }).safeParse(req.body)
+    if (!b.success) return reply.code(400).send({ error: 'O resumo é demasiado comprido (máximo 1500 caracteres).' })
+    return withTenant(req.user.tid, async (tx) => {
+      const r = await tx`update ppi_inspections set summary_note = ${b.data.text?.trim() || null}
+                         where id = ${req.params.id} and tenant_id = ${req.user.tid} returning id`
+      if (!r.length) return reply.code(404).send({ error: 'Inspeção não encontrada' })
       return reply.send({ ok: true })
     })
   })

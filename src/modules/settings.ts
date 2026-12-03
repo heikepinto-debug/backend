@@ -138,7 +138,8 @@ export async function settingsRoutes(app: FastifyInstance) {
   // ── DEFINIÇÕES DA OFICINA ───────────────────────────────────
   app.get('/settings/workshop', { preHandler: [guard('config:manage')] }, async (req: any) => {
     return withTenant(req.user.tid, async (tx) => {
-      const [t] = await tx`select name, nuit, phone, email, address, brand_primary_color, diag_authorization_on, allow_third_party_signer, stale_days, scan_required, labor_rate, quote_reminders, vat_rate, ppi_require_states, ppi_evidence
+      const [t] = await tx`select name, nuit, phone, email, address, brand_primary_color, diag_authorization_on, allow_third_party_signer, stale_days, scan_required, labor_rate, quote_reminders, vat_rate, ppi_require_states, ppi_evidence,
+                                  warranty_labor_days, warranty_labor_km, warranty_parts_months
                            from tenants where id = ${req.user.tid}`
       return { workshop: t }
     })
@@ -153,10 +154,19 @@ export async function settingsRoutes(app: FastifyInstance) {
       diagAuthorizationOn: z.boolean(), allowThirdPartySigner: z.boolean(), staleDays: z.number().int().min(1).max(60).optional(), scanRequired: z.boolean().optional(),
       laborRate: z.number().min(0).max(1_000_000).optional(), vatRate: z.number().min(0).max(50).optional(),
       ppiRequireStates: z.boolean().optional(), ppiEvidence: z.enum(['none', 'bad', 'bad_fair']).optional(), quoteReminders: z.array(z.string().trim().min(2).max(60)).max(12).optional(),
+      // Garantia que a oficina dá. null ou 0 = não indicar. Sem estes campos no pedido, fica como está.
+      warrantyLaborDays: z.number().int().min(0).max(3650).nullable().optional(),
+      warrantyLaborKm: z.number().int().min(0).max(1_000_000).nullable().optional(),
+      warrantyPartsMonths: z.number().int().min(0).max(240).nullable().optional(),
     }).safeParse(req.body)
-    if (!p.success) return reply.code(400).send({ error: 'Confirma o nome da oficina e a cor.' })
+    if (!p.success) return reply.code(400).send({ error: 'Confirma o nome da oficina, a cor e os prazos de garantia.' })
     const d = p.data
     return withTenant(req.user.tid, async (tx) => {
+      const [cur] = await tx`select warranty_labor_days, warranty_labor_km, warranty_parts_months from tenants where id = ${req.user.tid}`
+      const prazo = (novo: number | null | undefined, atual: any) => novo === undefined ? (atual ?? null) : (novo ? novo : null)
+      const gDias = prazo(d.warrantyLaborDays, cur?.warranty_labor_days)
+      const gKm = gDias ? prazo(d.warrantyLaborKm, cur?.warranty_labor_km) : null      // os km só fazem sentido com um prazo em dias
+      const gMeses = prazo(d.warrantyPartsMonths, cur?.warranty_parts_months)
       await tx`update tenants set name = ${d.name}, nuit = ${d.nuit || null}, phone = ${d.phone || null}, email = ${d.email || null},
                address = ${d.address || null}, brand_primary_color = ${d.brandColor},
                diag_authorization_on = ${d.diagAuthorizationOn}, allow_third_party_signer = ${d.allowThirdPartySigner},
@@ -166,9 +176,114 @@ export async function settingsRoutes(app: FastifyInstance) {
                vat_rate = coalesce(${d.vatRate ?? null}, vat_rate),
                ppi_require_states = coalesce(${d.ppiRequireStates ?? null}, ppi_require_states),
                ppi_evidence = coalesce(${d.ppiEvidence ?? null}, ppi_evidence),
-               quote_reminders = coalesce(${d.quoteReminders ?? null}, quote_reminders)
+               quote_reminders = coalesce(${d.quoteReminders ?? null}, quote_reminders),
+               warranty_labor_days = ${gDias}, warranty_labor_km = ${gKm}, warranty_parts_months = ${gMeses}
                where id = ${req.user.tid}`
       await audit(tx, req.user.tid, req.user.sub, 'settings.workshop', 'tenant', req.user.tid, { nome: d.name, cor: d.brandColor })
+      return reply.send({ ok: true })
+    })
+  })
+
+  // ── TERMOS E CONDIÇÕES ──────────────────────────────────────
+  // Cada texto tem versões. Uma versão nasce em RASCUNHO (pode ser editada),
+  // e só passa a valer quando é ACTIVADA — a partir daí os clientes novos
+  // assinam essa. Uma versão que já esteve em vigor nunca mais muda: é o que
+  // os clientes assinaram, e é o que sai no PDF da entrada deles.
+  const TERM_KINDS: Record<string, string> = { geral: 'Termos gerais', non_runner: 'Veículo que entra sem funcionar' }
+  const termoBody = z.object({
+    version: z.string().trim().regex(/^\d{1,3}(\.\d{1,3}){0,2}$/, 'versão'),
+    content: z.string().trim().min(40).max(30000),
+  })
+
+  app.get('/settings/terms', { preHandler: [guard('config:manage')] }, async (req: any) => {
+    return withTenant(req.user.tid, async (tx) => {
+      const rows = await tx`
+        select tv.id, tv.kind, tv.version, tv.content, tv.active, tv.activated_at, tv.created_at,
+               case when tv.activated_at is null then 0
+                    when tv.kind = 'geral' then (select count(*)::int from job_orders jo where jo.tenant_id = tv.tenant_id and jo.terms_version = tv.version)
+                    when tv.kind = 'non_runner' then (select count(*)::int from job_orders jo where jo.tenant_id = tv.tenant_id and jo.non_runner_terms_version = tv.version)
+                    else 0 end as uses
+        from terms_versions tv
+        where tv.tenant_id = ${req.user.tid}
+        order by tv.kind, tv.created_at desc`
+      const kinds = [...new Set([...Object.keys(TERM_KINDS), ...rows.map((r: any) => r.kind)])]
+      return { kinds: kinds.map(k => {
+        const doTipo = rows.filter((r: any) => r.kind === k)
+        const active = doTipo.find((r: any) => r.active && r.activated_at) || null
+        // Versões que já estiveram em vigor (sem repetir o número da que está agora).
+        const vistas = new Set<string>(active ? [active.version] : [])
+        const history = doTipo.filter((r: any) => r.activated_at && !r.active && !vistas.has(r.version) && vistas.add(r.version))
+          .map((r: any) => ({ id: r.id, version: r.version, activated_at: r.activated_at, uses: r.uses }))
+        return { kind: k, label: TERM_KINDS[k] || k, active, draft: doTipo.find((r: any) => !r.activated_at) || null, history }
+      }) }
+    })
+  })
+
+  // Preparar uma versão nova (rascunho). Um rascunho de cada vez por texto.
+  app.post('/settings/terms', { preHandler: [guard('config:manage')] }, async (req: any, reply) => {
+    const p = termoBody.extend({ kind: z.string().regex(/^[a-z_]{2,30}$/) }).safeParse(req.body)
+    if (!p.success) return reply.code(400).send({ error: 'Escreve o número da versão (ex.: 1.2) e o texto dos termos.' })
+    const d = p.data
+    if (!TERM_KINDS[d.kind]) return reply.code(400).send({ error: 'Tipo de termos desconhecido.' })
+    return withTenant(req.user.tid, async (tx) => {
+      const [dup] = await tx`select 1 from terms_versions where tenant_id = ${req.user.tid} and kind = ${d.kind} and version = ${d.version}`
+      if (dup) return reply.code(409).send({ error: `Já existe uma versão ${d.version}. Dá outro número à versão nova.` })
+      const [rasc] = await tx`select 1 from terms_versions where tenant_id = ${req.user.tid} and kind = ${d.kind} and activated_at is null`
+      if (rasc) return reply.code(409).send({ error: 'Já há um rascunho destes termos. Edita esse ou apaga-o primeiro.' })
+      // Os parâmetros (parqueamento, prazos) seguem os da versão em vigor.
+      const [a] = await tx`select parking_fee, parking_grace_days, quote_approval_days, pickup_days, advance_threshold, advance_percent
+                           from terms_versions where tenant_id = ${req.user.tid} and kind = ${d.kind} and active order by created_at desc limit 1`
+      const [t] = await tx`
+        insert into terms_versions (tenant_id, kind, version, content, parking_fee, parking_grace_days, quote_approval_days, pickup_days,
+          advance_threshold, advance_percent, active, activated_at)
+        values (${req.user.tid}, ${d.kind}, ${d.version}, ${d.content}, ${a?.parking_fee ?? 1000}, ${a?.parking_grace_days ?? 7},
+          ${a?.quote_approval_days ?? 7}, ${a?.pickup_days ?? 7}, ${a?.advance_threshold ?? 100000}, ${a?.advance_percent ?? 50}, false, null)
+        returning id`
+      await audit(tx, req.user.tid, req.user.sub, 'terms.draft_create', 'terms_version', t.id, { kind: d.kind, version: d.version })
+      return reply.code(201).send({ ok: true, id: t.id })
+    })
+  })
+
+  // Editar um rascunho. O que já esteve em vigor não se edita.
+  app.patch('/settings/terms/:id', { preHandler: [guard('config:manage')] }, async (req: any, reply) => {
+    const p = termoBody.safeParse(req.body)
+    if (!p.success) return reply.code(400).send({ error: 'Escreve o número da versão (ex.: 1.2) e o texto dos termos.' })
+    const d = p.data
+    return withTenant(req.user.tid, async (tx) => {
+      const [t] = await tx`select id, kind, version, activated_at from terms_versions where id = ${req.params.id} and tenant_id = ${req.user.tid}`
+      if (!t) return reply.code(404).send({ error: 'Versão não encontrada' })
+      if (t.activated_at) return reply.code(409).send({ error: 'Esta versão já esteve em vigor e foi assinada por clientes. Para mudar o texto, prepara uma versão nova.' })
+      if (d.version !== t.version) {
+        const [dup] = await tx`select 1 from terms_versions where tenant_id = ${req.user.tid} and kind = ${t.kind} and version = ${d.version} and id <> ${t.id}`
+        if (dup) return reply.code(409).send({ error: `Já existe uma versão ${d.version}. Dá outro número a esta.` })
+      }
+      await tx`update terms_versions set version = ${d.version}, content = ${d.content} where id = ${t.id} and tenant_id = ${req.user.tid}`
+      await audit(tx, req.user.tid, req.user.sub, 'terms.draft_update', 'terms_version', t.id, { kind: t.kind, version: d.version })
+      return reply.send({ ok: true })
+    })
+  })
+
+  // Activar: a partir de agora, é esta versão que os clientes assinam.
+  app.post('/settings/terms/:id/activate', { preHandler: [guard('config:manage')] }, async (req: any, reply) => {
+    return withTenant(req.user.tid, async (tx) => {
+      const [t] = await tx`select id, kind, version, activated_at from terms_versions where id = ${req.params.id} and tenant_id = ${req.user.tid}`
+      if (!t) return reply.code(404).send({ error: 'Versão não encontrada' })
+      if (t.activated_at) return reply.code(409).send({ error: 'Esta versão já foi activada.' })
+      await tx`update terms_versions set active = false where tenant_id = ${req.user.tid} and kind = ${t.kind} and id <> ${t.id}`
+      await tx`update terms_versions set active = true, activated_at = now() where id = ${t.id} and tenant_id = ${req.user.tid}`
+      await audit(tx, req.user.tid, req.user.sub, 'terms.activate', 'terms_version', t.id, { kind: t.kind, version: t.version })
+      return reply.send({ ok: true })
+    })
+  })
+
+  // Apagar um rascunho.
+  app.delete('/settings/terms/:id', { preHandler: [guard('config:manage')] }, async (req: any, reply) => {
+    return withTenant(req.user.tid, async (tx) => {
+      const [t] = await tx`select id, kind, version, activated_at from terms_versions where id = ${req.params.id} and tenant_id = ${req.user.tid}`
+      if (!t) return reply.code(404).send({ error: 'Versão não encontrada' })
+      if (t.activated_at) return reply.code(409).send({ error: 'Só se apagam rascunhos. Esta versão já esteve em vigor.' })
+      await tx`delete from terms_versions where id = ${t.id} and tenant_id = ${req.user.tid}`
+      await audit(tx, req.user.tid, req.user.sub, 'terms.draft_delete', 'terms_version', t.id, { kind: t.kind, version: t.version })
       return reply.send({ ok: true })
     })
   })

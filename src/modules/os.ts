@@ -234,8 +234,18 @@ export async function osRoutes(app: FastifyInstance) {
         // Catálogo de tipos de serviço (para acrescentar serviços rápido).
         const serviceTypes = await tx`select id, name from service_types where tenant_id = ${req.user.tid} and active = true order by sort_order, name`
         const diag = await loadDiag(tx, req.user.tid, joId)
+        // A última vez que este carro saiu daqui, antes desta visita, com a garantia que
+        // ficou registada. É o que deixa avisar: «voltou dentro da garantia» ou «a garantia já terminou».
+        const [visitaAnterior] = await tx`
+          select h.id, h.number, h.delivered_at, h.km_exit, h.warranty_until::text as warranty_until, h.warranty_km_until
+          from job_orders h
+          where h.tenant_id = ${req.user.tid} and h.vehicle_id = ${jo.vehicle_id} and h.id <> ${joId}
+            and h.status = 'delivered' and h.delivered_at is not null and h.warranty_until is not null
+            and h.delivered_at < coalesce(${jo.received_at}, ${jo.created_at}, now())
+          order by h.delivered_at desc limit 1`
         return { jo, problems, services, team, serviceTypes, checks: diag.checks, causes: diag.causes,
-          diagAuthorizationOn: tenant?.diag_authorization_on ?? true, scanRequired: tenant?.scan_required ?? true }
+          diagAuthorizationOn: tenant?.diag_authorization_on ?? true, scanRequired: tenant?.scan_required ?? true,
+          visitaAnterior: visitaAnterior || null }
       })
     } catch (e: any) {
       app.log.error({ err: e, joId }, 'os load failed')
@@ -487,7 +497,8 @@ export async function osRoutes(app: FastifyInstance) {
       total += await quoteLinesTotal(tx, req.user.tid, [joId])   // outras linhas do orçamento (consumíveis, diagnóstico…)
       total = await comIva(tx, req.user.tid, total)               // o cliente paga com IVA
       const [jo] = await tx`select payment_status, paid_amount, paid_method, paid_at from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
-      return { total, paymentStatus: jo?.payment_status || 'unpaid', paidAmount: jo?.paid_amount ?? null, paidMethod: jo?.paid_method ?? null, paidAt: jo?.paid_at ?? null }
+      const [t] = await tx`select vat_rate from tenants where id = ${req.user.tid}`
+      return { total, vatRate: Number(t?.vat_rate || 0), paymentStatus: jo?.payment_status || 'unpaid', paidAmount: jo?.paid_amount ?? null, paidMethod: jo?.paid_method ?? null, paidAt: jo?.paid_at ?? null }
     })
   })
 
@@ -498,18 +509,27 @@ export async function osRoutes(app: FastifyInstance) {
       amount: z.number().nonnegative(),
       method: z.enum(['mpesa', 'emola', 'transfer', 'cash', 'pos']).nullable().optional(),
       note: z.string().max(300).nullable().optional(),
+      // O dia em que o cliente pagou: é ele que decide em que mês o dinheiro conta.
+      paidOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+      // O valor pago inclui IVA (por defeito sim, se a oficina cobra IVA).
+      vatIncluded: z.boolean().optional(),
     }).safeParse(req.body)
     if (!b.success) return reply.code(400).send({ error: 'Falta o valor pago.' })
     const d = b.data
+    // Tolerância de um dia: o servidor conta em UTC e a oficina pode estar umas horas à frente.
+    if (d.paidOn && (isNaN(Date.parse(d.paidOn)) || d.paidOn > new Date(Date.now() + 86400000).toISOString().slice(0, 10)))
+      return reply.code(400).send({ error: 'O dia do pagamento não pode ser no futuro.' })
+    const dia = d.paidOn || null
     return withTenant(req.user.tid, async (tx) => {
       const [jo] = await tx`select id from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
       if (!jo) return reply.code(404).send({ error: 'OS não encontrada' })
       await tx`insert into payments (tenant_id, job_order_id, amount, method, note, created_by)
         values (${req.user.tid}, ${joId}, ${d.amount}, ${d.method ?? null}, ${d.note?.trim() || null}, ${req.user.sub})`
       await tx`update job_orders set payment_status = 'paid', paid_amount = ${d.amount}, paid_method = ${d.method ?? null},
-        paid_at = now(), paid_by = ${req.user.sub} where id = ${joId} and tenant_id = ${req.user.tid}`
-      await syncCarPaymentToLedger(tx, req.user.tid, joId, req.user.sub, d.amount, d.method ?? null)
-      await audit(tx, req.user.tid, req.user.sub, 'os.paid', 'job_order', joId, { amount: d.amount, method: d.method })
+        paid_at = case when ${dia}::date is null or ${dia}::date >= current_date then now() else ${dia}::date + time '12:00' end,
+        paid_by = ${req.user.sub} where id = ${joId} and tenant_id = ${req.user.tid}`
+      await syncCarPaymentToLedger(tx, req.user.tid, joId, req.user.sub, d.amount, d.method ?? null, { paidOn: dia, vatIncluded: d.vatIncluded })
+      await audit(tx, req.user.tid, req.user.sub, 'os.paid', 'job_order', joId, { amount: d.amount, method: d.method, paidOn: dia, vatIncluded: d.vatIncluded ?? null })
       return reply.send({ ok: true })
     })
   })
