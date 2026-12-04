@@ -103,6 +103,9 @@ export async function adminRoutes(app: FastifyInstance) {
 
         // 4b) Plano de categorias financeiras genérico (o dono ajusta depois).
         await tx`select seed_ledger_categories(${tid})`
+        // 4c) Feriados nacionais deste ano e do seguinte, para a folha de salários (o dono acerta-os em Salários → Regras).
+        await tx`select seed_closed_days(${tid}::uuid, extract(year from now())::int), seed_closed_days(${tid}::uuid, extract(year from now())::int + 1)
+                 from tenants where id = ${tid} and country = 'MOZ'`
         await tx`update ledger_categories set team_visible = true
                  where tenant_id = ${tid} and ((flow = 'cost' and group_name = 'Operação') or flow = 'revenue')`
 

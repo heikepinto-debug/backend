@@ -1,0 +1,452 @@
+// ============================================================
+// Salários (v119) — só o dono
+//
+// As pessoas a quem a oficina paga, as regras e a folha de cada mês.
+// A folha de um mês em rascunho não está guardada em lado nenhum: calcula-se
+// na hora (lib/folha.ts) a partir de
+//   • o que cada pessoa ganha (staff, staff_extras),
+//   • o horário e os dias fechados (tenants.work_rules, closed_days),
+//   • o que o dono escreveu para esse mês (payroll_inputs: faltas, dias dados,
+//     horas em falta, acertos, valor à mão),
+//   • e a comissão, que vem das Contas do mês (a percentagem do departamento
+//     sobre a linha «antes dos salários»).
+// Fechar a folha guarda o cálculo como ficou (payroll_runs.snapshot) e lança
+// os salários nas contas (ledger_entries com source = 'payroll'): já pagos,
+// por pagar, ou nada (quando o dono já os lançou à mão). Reabrir apaga esses
+// lançamentos e volta ao rascunho.
+// ============================================================
+import { FastifyInstance } from 'fastify'
+import { z } from 'zod'
+import { withTenant, audit, can, supabase, BUCKET } from '../lib/core.js'
+import { contasDoMes, donoConfirma, erroDeData } from './ledger.js'
+import { n2, diasDoMes, lerRegras, calcularPessoa, horasDoMes, SEM_ENTRADAS, type Pessoa, type Entradas, type Contexto } from '../lib/folha.js'
+
+function guard(perm: string) {
+  return async (req: any, reply: any) => {
+    try { await req.jwtVerify() } catch { return reply.code(401).send({ error: 'Não autenticado' }) }
+    if (!can(req.user.perms, perm)) return reply.code(403).send({ error: 'Sem permissão', needed: perm })
+  }
+}
+
+const MES = /^\d{4}-(0[1-9]|1[0-2])$/
+const DIA = /^\d{4}-\d{2}-\d{2}$/
+const HORA = /^([01]\d|2[0-3]):[0-5]\d$/
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const METODOS = ['bank', 'cash', 'mpesa', 'emola', 'card'] as const
+const MESES_PT = ['Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho', 'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro']
+export const nomeDoMes = (m: string) => `${MESES_PT[Number(m.slice(5, 7)) - 1]} de ${m.slice(0, 4)}`
+const mesMin = (m: string) => nomeDoMes(m).toLowerCase()
+const hojeIso = () => new Date().toISOString().slice(0, 10)
+const mesSeguinte = (m: string) => { const [y, mm] = m.split('-').map(Number); const i = y * 12 + mm; return `${Math.floor(i / 12)}-${String(i % 12 + 1).padStart(2, '0')}` }
+const dataExiste = (d: string) => { const r = new Date(d + 'T00:00:00Z'); return !isNaN(r.getTime()) && r.toISOString().slice(0, 10) === d }
+const lista = (ids: string[]) => '{' + ids.join(',') + '}'
+const json = (v: any) => typeof v === 'string' ? (() => { try { return JSON.parse(v) } catch { return null } })() : v
+
+// ── Ler da base de dados o que a conta precisa ──────────────
+type PessoaBD = Pessoa & { active: boolean; sort_order: number; department: string | null }
+async function pessoas(tx: any, tid: string): Promise<PessoaBD[]> {
+  const rows = await tx`
+    select s.id, s.name, s.role_title, s.department_id, d.name as department, s.base_salary, s.attendance_applies, s.commission_department_id, s.commission_share,
+           s.started_on::text as started_on, s.ended_on::text as ended_on, s.active, s.sort_order
+    from staff s left join departments d on d.id = s.department_id and d.active = true
+    where s.tenant_id = ${tid} order by s.active desc, s.sort_order, s.name`
+  const ex = await tx`select id, staff_id, name, amount, on_payslip, category_id from staff_extras where tenant_id = ${tid} order by sort_order, created_at`
+  return rows.map((s: any) => ({ ...s, base_salary: Number(s.base_salary), commission_share: s.commission_share == null ? null : Number(s.commission_share),
+    department_id: s.department ? s.department_id : null,      // de um departamento entretanto desligado: passa a ser de toda a oficina
+    extras: ex.filter((x: any) => x.staff_id === s.id).map((x: any) => ({ id: x.id, name: x.name, amount: Number(x.amount), on_payslip: !!x.on_payslip, category_id: x.category_id })) }))
+}
+// A comissão de cada departamento num mês, como as Contas do mês a dão.
+async function comissoesDoMes(tx: any, tid: string, mes: string) {
+  const contas = await contasDoMes(tx, tid, mes)
+  const m = new Map<string, { nome: string; percent: number; valor: number; base: number }>()
+  for (const d of (contas.departamentos || []) as any[]) {
+    if (d.id && d.comissao) m.set(d.id, { nome: d.name, percent: Number(d.comissao.percent), valor: Number(d.comissao.valor), base: Number(d.antes ?? d.lucro ?? 0) })
+  }
+  return m
+}
+async function contexto(tx: any, tid: string, mes: string): Promise<Contexto & { fechadosDoMes: { day: string; name: string | null }[]; semFeriados: boolean }> {
+  const [t] = await tx`select work_rules from tenants where id = ${tid}`
+  const dias = diasDoMes(mes), ano = mes.slice(0, 4)
+  const f = await tx`select day::text as day, name from closed_days where tenant_id = ${tid} and day >= ${dias[0]}::date and day <= ${dias[dias.length - 1]}::date order by day`
+  const [{ n }] = await tx`select count(*)::int as n from closed_days where tenant_id = ${tid} and day >= ${ano + '-01-01'}::date and day <= ${ano + '-12-31'}::date`
+  return { mes, regras: lerRegras(json(t?.work_rules)), fechados: new Set(f.map((x: any) => x.day as string)), comissoes: await comissoesDoMes(tx, tid, mes),
+           fechadosDoMes: f.map((x: any) => ({ day: x.day, name: x.name })), semFeriados: n === 0 }
+}
+function lerEntradas(r: any): Entradas {
+  if (!r) return SEM_ENTRADAS
+  const datas = (v: any) => (Array.isArray(v) ? v : []).map((d: any) => d instanceof Date ? d.toISOString().slice(0, 10) : String(d).slice(0, 10))
+  const items = json(r.items)
+  return { absences: datas(r.absences), granted: datas(r.granted), deficit_hours: Number(r.deficit_hours) || 0,
+    items: (Array.isArray(items) ? items : []).filter((i: any) => i && ['bonus', 'deduction', 'advance'].includes(i.kind)),
+    override_net: r.override_net == null ? null : Number(r.override_net), note: r.note || null }
+}
+// A folha de um mês em rascunho: quem está cá nesse mês (ou tem alguma coisa escrita para ele).
+async function folhaRascunho(tx: any, tid: string, mes: string) {
+  const ctx = await contexto(tx, tid, mes)
+  const todas = await pessoas(tx, tid)
+  const ent = await tx`select staff_id, absences::text[] as absences, granted::text[] as granted, deficit_hours, items, override_net, note
+                       from payroll_inputs where tenant_id = ${tid} and month = ${mes}`
+  const porPessoa = new Map<string, any>(ent.map((r: any) => [r.staff_id, r]))
+  const dias = diasDoMes(mes), primeiro = dias[0], ultimo = dias[dias.length - 1]
+  const naFolha = todas.filter(p => (p.active || porPessoa.has(p.id)) && (!p.started_on || p.started_on <= ultimo) && (!p.ended_on || p.ended_on >= primeiro))
+  const people = naFolha.map(p => { const e = lerEntradas(porPessoa.get(p.id)); return { ...calcularPessoa(p, e, ctx), department: p.department, entradas: e } })
+  // as partes da comissão de um departamento não podem somar mais de 100%
+  const avisos: string[] = []
+  const partes = new Map<string, number>()
+  for (const p of people) if (p.comissao) partes.set(p.comissao.departmentId, (partes.get(p.comissao.departmentId) || 0) + p.comissao.share)
+  for (const [dep, soma] of partes) if (soma > 100.001) avisos.push(`As partes da comissão de ${ctx.comissoes.get(dep)?.nome || 'um departamento'} somam ${String(n2(soma)).replace('.', ',')}%: está a pagar-se mais do que a comissão. Acerta-as em Pessoas.`)
+  return { ctx, people, horasMes: horasDoMes(ctx), avisos }
+}
+const totais = (people: { aPagar: number; aParte: number }[]) => {
+  const aPagar = n2(people.reduce((a, p) => a + p.aPagar, 0)), aParte = n2(people.reduce((a, p) => a + p.aParte, 0))
+  return { aPagar, aParte, total: n2(aPagar + aParte) }
+}
+
+export async function payrollRoutes(app: FastifyInstance) {
+  const dono = guard('pricing:manage')
+
+  // ── PESSOAS ─────────────────────────────────────────────────
+  app.get('/payroll/staff', { preHandler: [dono] }, async (req: any) => {
+    const tid = req.user.tid
+    return withTenant(tid, async (tx) => {
+      const todas = await pessoas(tx, tid)
+      const deps = await tx`select id, name, commission_percent from departments where tenant_id = ${tid} and active = true order by sort_order, name`
+      const cats = await tx`select id, name, group_name, coalesce(staff_cost, false) as staff_cost from ledger_categories
+                            where tenant_id = ${tid} and flow = 'cost' and active = true order by sort_order, name`
+      return {
+        staff: todas.map(p => ({ id: p.id, name: p.name, roleTitle: p.role_title, departmentId: p.department_id, department: p.department, baseSalary: p.base_salary,
+          attendanceApplies: p.attendance_applies, commissionDepartmentId: p.commission_department_id, commissionShare: p.commission_share,
+          startedOn: p.started_on, endedOn: p.ended_on, active: p.active,
+          extras: p.extras.map(x => ({ id: x.id, name: x.name, amount: x.amount, onPayslip: x.on_payslip, categoryId: x.category_id })) })),
+        departments: deps.map((d: any) => ({ id: d.id, name: d.name, commissionPercent: d.commission_percent == null ? null : Number(d.commission_percent) })),
+        categories: cats.map((c: any) => ({ id: c.id, name: c.name, group: c.group_name, staffCost: !!c.staff_cost })),
+      }
+    })
+  })
+
+  const dinheiro = z.number().finite().min(0).max(1_000_000_000)
+  const extraIn = z.object({ name: z.string().trim().min(2).max(60), amount: z.number().finite().positive().max(1_000_000_000), onPayslip: z.boolean().optional(), categoryId: z.string().uuid().nullable().optional() })
+  const pessoaIn = z.object({
+    name: z.string().trim().min(2).max(80), roleTitle: z.string().trim().max(80).nullable().optional(),
+    departmentId: z.string().uuid().nullable().optional(), baseSalary: dinheiro.optional(), attendanceApplies: z.boolean().optional(),
+    commissionDepartmentId: z.string().uuid().nullable().optional(), commissionShare: z.number().finite().positive().max(100).nullable().optional(),
+    startedOn: z.string().regex(DIA).nullable().optional(), endedOn: z.string().regex(DIA).nullable().optional(),
+    active: z.boolean().optional(), extras: z.array(extraIn).max(10).optional(),
+  })
+  // Confere o que não cabe no esquema: departamentos e categorias da oficina, datas que existem e pela ordem.
+  async function conferePessoa(tx: any, tid: string, d: any): Promise<string | null> {
+    for (const k of ['departmentId', 'commissionDepartmentId'] as const) {
+      if (d[k]) { const [x] = await tx`select 1 from departments where id = ${d[k]} and tenant_id = ${tid} and active = true`; if (!x) return 'Esse departamento não existe nesta oficina (ou está desligado).' }
+    }
+    for (const k of ['startedOn', 'endedOn'] as const) if (d[k] && !dataExiste(d[k])) return 'Essa data não existe.'
+    if (d.startedOn && d.endedOn && d.endedOn < d.startedOn) return 'A data de saída é antes da de entrada.'
+    for (const x of d.extras || []) {
+      if (x.categoryId) { const [c] = await tx`select 1 from ledger_categories where id = ${x.categoryId} and tenant_id = ${tid} and flow = 'cost' and active = true`; if (!c) return 'A categoria de um dos pagamentos fixos não existe nesta oficina.' }
+    }
+    return null
+  }
+  async function gravarExtras(tx: any, tid: string, staffId: string, extras: any[]) {
+    await tx`delete from staff_extras where tenant_id = ${tid} and staff_id = ${staffId}`
+    let i = 0
+    for (const x of extras) {
+      await tx`insert into staff_extras (tenant_id, staff_id, name, amount, on_payslip, category_id, sort_order)
+               values (${tid}, ${staffId}, ${x.name}, ${n2(x.amount)}, ${!!x.onPayslip}, ${x.onPayslip ? null : (x.categoryId ?? null)}, ${i++})`
+    }
+  }
+  app.post('/payroll/staff', { preHandler: [dono] }, async (req: any, reply) => {
+    const p = pessoaIn.safeParse(req.body)
+    if (!p.success) return reply.code(400).send({ error: 'Escreve o nome da pessoa. Os valores não podem ser negativos.' })
+    const d = p.data, tid = req.user.tid
+    return withTenant(tid, async (tx) => {
+      const erro = await conferePessoa(tx, tid, d)
+      if (erro) return reply.code(400).send({ error: erro })
+      const [dup] = await tx`select 1 from staff where tenant_id = ${tid} and lower(name) = ${d.name.toLowerCase()}`
+      if (dup) return reply.code(409).send({ error: 'Já há uma pessoa com esse nome.' })
+      const [{ n }] = await tx`select coalesce(max(sort_order), 0) + 1 as n from staff where tenant_id = ${tid}`
+      const [s] = await tx`
+        insert into staff (tenant_id, name, role_title, department_id, base_salary, attendance_applies, commission_department_id, commission_share, started_on, ended_on, sort_order)
+        values (${tid}, ${d.name}, ${d.roleTitle?.trim() || null}, ${d.departmentId ?? null}, ${n2(d.baseSalary ?? 0)}, ${d.attendanceApplies ?? true},
+                ${d.commissionDepartmentId ?? null}, ${d.commissionDepartmentId ? (d.commissionShare ?? 100) : null}, ${d.startedOn ?? null}, ${d.endedOn ?? null}, ${n})
+        returning id`
+      if (d.extras?.length) await gravarExtras(tx, tid, s.id, d.extras)
+      await audit(tx, tid, req.user.sub, 'payroll.staff_create', 'staff', s.id, { nome: d.name })      // os valores não vão para o histórico
+      return reply.code(201).send({ ok: true, id: s.id })
+    })
+  })
+  app.patch('/payroll/staff/:id', { preHandler: [dono] }, async (req: any, reply) => {
+    const p = pessoaIn.partial().safeParse(req.body)
+    if (!p.success || !UUID.test(req.params.id)) return reply.code(400).send({ error: 'Confirma o nome e os valores. Não podem ser negativos.' })
+    const d = p.data, tid = req.user.tid
+    const tem = (k: string) => Object.prototype.hasOwnProperty.call(d, k)
+    return withTenant(tid, async (tx) => {
+      const [s] = await tx`select *, started_on::text as de, ended_on::text as ate from staff where id = ${req.params.id} and tenant_id = ${tid}`
+      if (!s) return reply.code(404).send({ error: 'Pessoa não encontrada' })
+      const erro = await conferePessoa(tx, tid, { ...d, startedOn: tem('startedOn') ? d.startedOn : s.de, endedOn: tem('endedOn') ? d.endedOn : s.ate })
+      if (erro) return reply.code(400).send({ error: erro })
+      if (d.name && d.name.toLowerCase() !== String(s.name).toLowerCase()) {
+        const [dup] = await tx`select 1 from staff where tenant_id = ${tid} and id <> ${s.id} and lower(name) = ${d.name.toLowerCase()}`
+        if (dup) return reply.code(409).send({ error: 'Já há uma pessoa com esse nome.' })
+      }
+      const comDep = tem('commissionDepartmentId') ? (d.commissionDepartmentId ?? null) : s.commission_department_id
+      const comParte = !comDep ? null : tem('commissionShare') ? (d.commissionShare ?? 100) : (s.commission_share ?? 100)
+      await tx`
+        update staff set name = ${d.name ?? s.name}, role_title = ${tem('roleTitle') ? (d.roleTitle?.trim() || null) : s.role_title},
+          department_id = ${tem('departmentId') ? (d.departmentId ?? null) : s.department_id},
+          base_salary = ${tem('baseSalary') ? n2(d.baseSalary ?? 0) : s.base_salary}, attendance_applies = ${d.attendanceApplies ?? s.attendance_applies},
+          commission_department_id = ${comDep}, commission_share = ${comParte},
+          started_on = ${tem('startedOn') ? (d.startedOn ?? null) : s.de}, ended_on = ${tem('endedOn') ? (d.endedOn ?? null) : s.ate},
+          active = ${d.active ?? s.active}
+        where id = ${s.id} and tenant_id = ${tid}`
+      if (d.extras) await gravarExtras(tx, tid, s.id, d.extras)
+      await audit(tx, tid, req.user.sub, 'payroll.staff_update', 'staff', s.id, { campos: Object.keys(d) })
+      return reply.send({ ok: true })
+    })
+  })
+
+  // ── REGRAS: horário, tolerância e dias fechados ─────────────
+  app.get('/payroll/rules', { preHandler: [dono] }, async (req: any) => {
+    const tid = req.user.tid
+    return withTenant(tid, async (tx) => {
+      const [t] = await tx`select work_rules from tenants where id = ${tid}`
+      const dias = await tx`select id, day::text as day, name from closed_days where tenant_id = ${tid} and day >= (date_trunc('year', now()) - interval '1 year')::date order by day`
+      return { rules: lerRegras(json(t?.work_rules)), custom: !!t?.work_rules, closedDays: dias }
+    })
+  })
+  app.put('/payroll/rules', { preHandler: [dono] }, async (req: any, reply) => {
+    const dia = z.object({ in: z.string().regex(HORA), out: z.string().regex(HORA), hours: z.number().finite().positive().max(24) }).nullable()
+    const p = z.object({ week: z.object({ '0': dia, '1': dia, '2': dia, '3': dia, '4': dia, '5': dia, '6': dia }), deficitTolerance: z.number().finite().min(0).max(100) }).safeParse(req.body)
+    if (!p.success) return reply.code(400).send({ error: 'Confirma as horas de cada dia e a tolerância (de 0 a 100%).' })
+    const r = p.data
+    for (const d of Object.values(r.week)) {
+      if (!d) continue
+      if (d.out <= d.in) return reply.code(400).send({ error: 'A hora de saída tem de ser depois da de entrada.' })
+      const [h1, m1] = d.in.split(':').map(Number), [h2, m2] = d.out.split(':').map(Number)
+      if (d.hours > (h2 * 60 + m2 - h1 * 60 - m1) / 60 + 0.001) return reply.code(400).send({ error: 'As horas de trabalho de um dia não podem ser mais do que o tempo entre a entrada e a saída.' })
+    }
+    if (!Object.values(r.week).some(Boolean)) return reply.code(400).send({ error: 'A oficina tem de trabalhar pelo menos um dia por semana.' })
+    const tid = req.user.tid
+    return withTenant(tid, async (tx) => {
+      await tx`update tenants set work_rules = ${JSON.stringify(r)}::text::jsonb where id = ${tid}`
+      await audit(tx, tid, req.user.sub, 'payroll.rules', 'tenant', tid, { tolerancia: r.deficitTolerance })
+      return reply.send({ ok: true, rules: lerRegras(r) })
+    })
+  })
+  app.post('/payroll/closed-days', { preHandler: [dono] }, async (req: any, reply) => {
+    const p = z.union([z.object({ day: z.string().regex(DIA), name: z.string().trim().max(80).nullable().optional() }), z.object({ year: z.number().int().min(2020).max(2100) })]).safeParse(req.body)
+    if (!p.success) return reply.code(400).send({ error: 'Escolhe o dia.' })
+    const tid = req.user.tid, d: any = p.data
+    return withTenant(tid, async (tx) => {
+      if (d.year != null) {
+        const [{ n }] = await tx`select seed_closed_days(${tid}::uuid, ${d.year}::int) as n`
+        return reply.send({ ok: true, added: Number(n) })
+      }
+      if (!dataExiste(d.day)) return reply.code(400).send({ error: 'Essa data não existe.' })
+      const ins = await tx`insert into closed_days (tenant_id, day, name) values (${tid}, ${d.day}, ${d.name?.trim() || null}) on conflict (tenant_id, day) do nothing returning id`
+      if (!ins.length) return reply.code(409).send({ error: 'Esse dia já está na lista.' })
+      return reply.code(201).send({ ok: true, id: ins[0].id })
+    })
+  })
+  app.delete('/payroll/closed-days/:id', { preHandler: [dono] }, async (req: any, reply) => {
+    if (!UUID.test(req.params.id)) return reply.code(404).send({ error: 'Dia não encontrado' })
+    const tid = req.user.tid
+    return withTenant(tid, async (tx) => {
+      const r = await tx`delete from closed_days where id = ${req.params.id} and tenant_id = ${tid} returning id`
+      if (!r.length) return reply.code(404).send({ error: 'Dia não encontrado' })
+      return reply.send({ ok: true })
+    })
+  })
+
+  // ── A FOLHA DE UM MÊS ───────────────────────────────────────
+  app.get('/payroll/month', { preHandler: [dono] }, async (req: any, reply) => {
+    const mes = String((req.query as any)?.month || '')
+    if (!MES.test(mes)) return reply.code(400).send({ error: 'Mês inválido' })
+    const tid = req.user.tid
+    return withTenant(tid, async (tx) => {
+      const [run] = await tx`select r.id, r.closed_at, r.paid_on::text as paid_on, r.payment_method, r.snapshot, u.full_name as closed_by_name
+                             from payroll_runs r left join users u on u.id = r.closed_by where r.tenant_id = ${tid} and r.month = ${mes}`
+      if (run) {
+        const snap = json(run.snapshot) || {}
+        const lanc = await tx`
+          select le.id, le.staff_id, le.cost, le.is_open, coalesce(le.settled_on, le.entry_date)::text as acct_date, le.payment_method, le.description,
+                 le.statement_line_id, c.name as category_name
+          from ledger_entries le left join ledger_categories c on c.id = le.category_id
+          where le.tenant_id = ${tid} and le.payroll_run_id = ${run.id} and le.ignored = false order by le.created_at, le.id`
+        const soma = (aberto: boolean) => n2(lanc.filter((l: any) => !!l.is_open === aberto).reduce((a: number, l: any) => a + Number(l.cost), 0))
+        // As contas do mês mexeram depois de a folha fechar? Então a comissão de agora já não é a que está na folha.
+        const agora = await comissoesDoMes(tx, tid, mes)
+        const mudou: { departmentName: string; naFolha: number; agora: number }[] = []
+        const vistos = new Set<string>()
+        for (const p of (snap.people || []) as any[]) {
+          const c = p.comissao
+          if (!c || vistos.has(c.departmentId)) continue
+          vistos.add(c.departmentId)
+          const inteira = c.share > 0 ? n2(c.valor * 100 / c.share) : c.valor      // a comissão do departamento, antes de repartida
+          const hoje = agora.get(c.departmentId)?.valor ?? 0
+          if (Math.abs(hoje - inteira) > 0.05) mudou.push({ departmentName: c.departmentName, naFolha: inteira, agora: n2(hoje) })
+        }
+        return { month: mes, status: 'closed', ...snap,
+          closed: { at: run.closed_at, by: run.closed_by_name, paidOn: run.paid_on, method: run.payment_method, mode: snap.mode || (run.paid_on ? 'paid' : 'open') },
+          entries: lanc.map((l: any) => ({ id: l.id, staffId: l.staff_id, valor: Number(l.cost), open: !!l.is_open, date: l.acct_date, method: l.payment_method,
+            category: l.category_name, description: l.description, inStatement: !!l.statement_line_id })),
+          pago: soma(false), porPagar: soma(true), mudou }
+      }
+      const { ctx, people, horasMes, avisos } = await folhaRascunho(tx, tid, mes)
+      const esteMes = hojeIso().slice(0, 7)
+      if (people.length && ctx.semFeriados) avisos.push(`Ainda não há feriados de ${mes.slice(0, 4)} na lista dos dias fechados. Junta-os em Regras, para as horas previstas saírem certas.`)
+      if (people.some(p => p.comissao) && mes === esteMes) avisos.push('O mês ainda está a correr: a comissão vai mudando com o que entrar e sair até ao fim do mês.')
+      // Para não lançar a dobrar: o que já foi lançado à mão em salários e bónus desde o princípio do mês,
+      // e os custos fixos de todos os meses que são de salários.
+      const dias = diasDoMes(mes)
+      const [man] = await tx`
+        select count(*)::int as n, coalesce(sum(le.cost), 0) as valor
+        from ledger_entries le join ledger_categories c on c.id = le.category_id
+        where le.tenant_id = ${tid} and le.ignored = false and le.cost > 0 and coalesce(c.staff_cost, false) = true and le.source <> 'payroll'
+          and coalesce(le.settled_on, le.entry_date) >= ${dias[0]}::date
+          and coalesce(le.settled_on, le.entry_date) < (${dias[0]}::date + interval '2 months')::date`
+      const fixos = await tx`
+        select f.id, f.name, f.amount from fixed_costs f join ledger_categories c on c.id = f.category_id
+        where f.tenant_id = ${tid} and f.active = true and coalesce(c.staff_cost, false) = true order by f.sort_order, f.name`
+      return { month: mes, status: 'draft', closed: null, horasMes, tolerancia: ctx.regras.deficitTolerance, fechados: ctx.fechadosDoMes, people, totals: totais(people), avisos,
+        manuais: { n: man.n, valor: n2(Number(man.valor)), desde: dias[0] },
+        fixosDePessoal: fixos.map((f: any) => ({ id: f.id, name: f.name, amount: Number(f.amount) })) }
+    })
+  })
+
+  // O que o dono escreve para uma pessoa num mês (só com a folha por fechar).
+  const acertoIn = z.object({ kind: z.enum(['bonus', 'deduction', 'advance']), label: z.string().trim().min(1).max(80), amount: z.number().finite().positive().max(1_000_000_000), from: z.string().regex(MES).optional() })
+  const entradasIn = z.object({
+    absences: z.array(z.string().regex(DIA)).max(31).optional(), granted: z.array(z.string().regex(DIA)).max(31).optional(),
+    deficitHours: z.number().finite().min(0).max(400).optional(), items: z.array(acertoIn).max(20).optional(),
+    overrideNet: dinheiro.nullable().optional(), note: z.string().trim().max(300).nullable().optional(),
+  })
+  app.put('/payroll/month/:month/staff/:staffId', { preHandler: [dono] }, async (req: any, reply) => {
+    const mes = String(req.params.month || '')
+    const p = entradasIn.safeParse(req.body)
+    if (!MES.test(mes) || !UUID.test(req.params.staffId) || !p.success) return reply.code(400).send({ error: 'Confirma os dias e os valores: não podem ser negativos.' })
+    const d = p.data, tid = req.user.tid
+    const tem = (k: string) => Object.prototype.hasOwnProperty.call(d, k)
+    for (const dia of [...(d.absences || []), ...(d.granted || [])]) {
+      if (dia.slice(0, 7) !== mes || !dataExiste(dia)) return reply.code(400).send({ error: `O dia ${dia.split('-').reverse().join('/')} não é de ${mesMin(mes)}.` })
+    }
+    return withTenant(tid, async (tx) => {
+      const [s] = await tx`select id from staff where id = ${req.params.staffId} and tenant_id = ${tid}`
+      if (!s) return reply.code(404).send({ error: 'Pessoa não encontrada' })
+      const [run] = await tx`select 1 from payroll_runs where tenant_id = ${tid} and month = ${mes}`
+      if (run) return reply.code(409).send({ error: `A folha de ${mesMin(mes)} já está fechada. Reabre-a para mudar.` })
+      const [ex] = await tx`select absences::text[] as absences, granted::text[] as granted, deficit_hours, items, override_net, note
+                            from payroll_inputs where tenant_id = ${tid} and month = ${mes} and staff_id = ${s.id}`
+      const a = lerEntradas(ex)
+      const faltas = [...new Set(tem('absences') ? d.absences! : a.absences)].sort()
+      const dados = [...new Set(tem('granted') ? d.granted! : a.granted)].sort()
+      if (faltas.some(x => dados.includes(x))) return reply.code(400).send({ error: 'Um dia não pode ser falta e dia dado ao mesmo tempo.' })
+      const itens = tem('items') ? d.items!.map(i => ({ kind: i.kind, label: i.label, amount: n2(i.amount), ...(i.from ? { from: i.from } : {}) })) : a.items
+      const v = { deficit: tem('deficitHours') ? n2(d.deficitHours!) : a.deficit_hours, over: tem('overrideNet') ? (d.overrideNet == null ? null : n2(d.overrideNet)) : a.override_net,
+                  note: tem('note') ? (d.note?.trim() || null) : a.note }
+      await tx`
+        insert into payroll_inputs (tenant_id, month, staff_id, absences, granted, deficit_hours, items, override_net, note, updated_at)
+        values (${tid}, ${mes}, ${s.id}, ${lista(faltas)}::date[], ${lista(dados)}::date[], ${v.deficit}, ${JSON.stringify(itens)}::text::jsonb, ${v.over}, ${v.note}, now())
+        on conflict (tenant_id, month, staff_id) do update set absences = excluded.absences, granted = excluded.granted, deficit_hours = excluded.deficit_hours,
+          items = excluded.items, override_net = excluded.override_net, note = excluded.note, updated_at = now()`
+      return reply.send({ ok: true })
+    })
+  })
+
+  // ── FECHAR: guardar o cálculo e lançar os salários nas contas ──
+  //   mode 'paid'  já pagos: lançados com o dia e o meio do pagamento
+  //        'open'  por pagar: ficam nos pendentes e marcam-se como pagos um a um
+  //        'none'  o dono já os lançou à mão: guarda-se a folha e não se lança nada
+  app.post('/payroll/month/:month/close', { preHandler: [dono] }, async (req: any, reply) => {
+    const mes = String(req.params.month || '')
+    const b = z.object({ mode: z.enum(['paid', 'open', 'none']), date: z.string().regex(DIA).optional(), method: z.enum(METODOS).optional() }).safeParse(req.body)
+    if (!MES.test(mes) || !b.success) return reply.code(400).send({ error: 'Diz se os salários já foram pagos.' })
+    const d = b.data, tid = req.user.tid, pago = d.mode === 'paid'
+    if (mes > hojeIso().slice(0, 7)) return reply.code(400).send({ error: 'Esse mês ainda não começou.' })
+    if (pago) {
+      if (!d.date || !d.method) return reply.code(400).send({ error: 'Escreve o dia em que pagaste e por onde.' })
+      const e = erroDeData(d.date)
+      if (e) return reply.code(400).send({ error: e })
+    }
+    return withTenant(tid, async (tx) => {
+      const [ja] = await tx`select 1 from payroll_runs where tenant_id = ${tid} and month = ${mes}`
+      if (ja) return reply.code(409).send({ error: `A folha de ${mesMin(mes)} já está fechada.` })
+      const { ctx, people, horasMes } = await folhaRascunho(tx, tid, mes)
+      const comValor = people.filter(p => p.aPagar > 0 || p.aParte > 0)
+      if (!comValor.length) return reply.code(400).send({ error: 'Não há nada a pagar nesta folha. Escreve primeiro os salários em Pessoas.' })
+      // as categorias dos salários e dos bónus: pela chave; senão, as que a oficina marcou como de pessoal
+      const cats = await tx`select id, name, system_key, nature, coalesce(staff_cost, false) as staff_cost from ledger_categories
+                            where tenant_id = ${tid} and flow = 'cost' and active = true order by sort_order, name`
+      const catSal = cats.find((c: any) => c.system_key === 'staff_salary') || cats.find((c: any) => c.staff_cost && c.nature === 'fixed') || cats.find((c: any) => c.staff_cost)
+      const catBon = cats.find((c: any) => c.system_key === 'staff_bonus') || cats.find((c: any) => c.staff_cost && c.id !== catSal?.id) || catSal
+      if (d.mode !== 'none' && !catSal) return reply.code(409).send({ error: 'Não encontro a categoria dos salários. Em Definições, marca qual é a categoria de «Salários e bónus».' })
+      const depsOn = new Set((await tx`select id from departments where tenant_id = ${tid} and active = true`).map((x: any) => x.id as string))
+      const conf = pago && await donoConfirma(tx, tid)
+      const snapshot = { mode: d.mode, horasMes, tolerancia: ctx.regras.deficitTolerance, fechados: ctx.fechadosDoMes, people, totals: totais(people), avisos: [] as string[] }
+      const [run] = await tx`
+        insert into payroll_runs (tenant_id, month, closed_by, paid_on, payment_method, snapshot)
+        values (${tid}, ${mes}, ${req.user.sub}, ${pago ? d.date! : null}, ${pago ? d.method! : null}, ${JSON.stringify(snapshot)}::text::jsonb) returning id`
+      let n = 0
+      const lancar = async (p: typeof people[number], cat: any, valor: number, descricao: string) => {
+        if (!(valor > 0)) return
+        const dep = p.departmentId && depsOn.has(p.departmentId) ? p.departmentId : null
+        await tx`
+          insert into ledger_entries (tenant_id, entry_date, department_id, is_transversal, category_id, category, payment_method, description, counterparty,
+            cost, revenue, source, created_by, pending_review, is_open, vat_included, validated, validated_at, validated_by, payroll_run_id, staff_id)
+          values (${tid}, ${pago ? d.date! : hojeIso()}, ${dep}, ${!dep}, ${cat.id}, ${cat.name}, ${pago ? d.method! : null}, ${descricao}, ${p.name},
+            ${n2(valor)}, 0, 'payroll', ${req.user.sub}, false, ${!pago}, false, ${conf}, case when ${conf} then now() else null end, ${conf ? req.user.sub : null}, ${run.id}, ${p.staffId})`
+        n++
+      }
+      const m = nomeDoMes(mes)
+      if (d.mode !== 'none') {
+        for (const p of comValor) {
+          await lancar(p, catSal, p.partes.salario, `Salário de ${m}`)
+          await lancar(p, catBon, p.partes.bonus, `${p.partes.bonusNome} de ${m}`)
+          for (const x of p.extrasAParte) await lancar(p, (x.categoryId && cats.find((k: any) => k.id === x.categoryId)) || catSal, x.amount, `${x.name}, ${m}`)
+        }
+      }
+      // o que não coube no terço dos descontos segue para o mês seguinte
+      const seg = mesSeguinte(mes)
+      for (const p of people) {
+        if (!(p.descontos.porDescontar > 0)) continue
+        const [ex] = await tx`select items from payroll_inputs where tenant_id = ${tid} and month = ${seg} and staff_id = ${p.staffId}`
+        const itens = [...lerEntradas(ex).items.filter(i => i.from !== mes), { kind: 'deduction', label: `Resto dos descontos de ${m}`, amount: p.descontos.porDescontar, from: mes }]
+        await tx`
+          insert into payroll_inputs (tenant_id, month, staff_id, items) values (${tid}, ${seg}, ${p.staffId}, ${JSON.stringify(itens)}::text::jsonb)
+          on conflict (tenant_id, month, staff_id) do update set items = excluded.items, updated_at = now()`
+      }
+      await audit(tx, tid, req.user.sub, 'payroll.close', 'payroll_run', run.id, { mes, pessoas: comValor.length, lancamentos: n, modo: d.mode })   // sem valores
+      return reply.code(201).send({ ok: true, entries: n, total: snapshot.totals.total })
+    })
+  })
+
+  // ── REABRIR: apaga os lançamentos que a folha fez e volta ao rascunho ──
+  app.post('/payroll/month/:month/reopen', { preHandler: [dono] }, async (req: any, reply) => {
+    const mes = String(req.params.month || '')
+    if (!MES.test(mes)) return reply.code(400).send({ error: 'Mês inválido' })
+    const tid = req.user.tid
+    return withTenant(tid, async (tx) => {
+      const [run] = await tx`select id from payroll_runs where tenant_id = ${tid} and month = ${mes}`
+      if (!run) return reply.code(404).send({ error: 'Essa folha não está fechada.' })
+      const [{ n: noBanco }] = await tx`select count(*)::int as n from ledger_entries where tenant_id = ${tid} and payroll_run_id = ${run.id} and statement_line_id is not null`
+      if (noBanco) return reply.code(409).send({ error: noBanco === 1
+        ? 'Um pagamento desta folha já está conferido com o extracto. Desliga-o primeiro nos Extractos.'
+        : `${noBanco} pagamentos desta folha já estão conferidos com o extracto. Desliga-os primeiro nos Extractos.` })
+      // um desconto que seguiu para o mês seguinte volta atrás — se essa folha ainda não foi fechada
+      const seg = mesSeguinte(mes)
+      const levados = (await tx`select id, items from payroll_inputs where tenant_id = ${tid} and month = ${seg}`)
+        .map((r: any) => ({ id: r.id, items: (json(r.items) || []) as any[] })).filter((r: any) => r.items.some((i: any) => i?.from === mes))
+      if (levados.length) {
+        const [fechada] = await tx`select 1 from payroll_runs where tenant_id = ${tid} and month = ${seg}`
+        if (fechada) return reply.code(409).send({ error: `A folha de ${mesMin(seg)} já foi fechada com um desconto que veio desta. Reabre essa primeiro.` })
+        for (const r of levados) {
+          await tx`update payroll_inputs set items = ${JSON.stringify(r.items.filter((i: any) => i?.from !== mes))}::text::jsonb, updated_at = now() where id = ${r.id} and tenant_id = ${tid}`
+        }
+      }
+      const apagados = await tx`delete from ledger_entries where tenant_id = ${tid} and payroll_run_id = ${run.id} returning id, receipt_path`
+      const recibos = apagados.map((x: any) => x.receipt_path).filter(Boolean)
+      if (recibos.length) { try { await supabase.storage.from(BUCKET).remove(recibos) } catch {} }
+      await tx`delete from payroll_runs where id = ${run.id} and tenant_id = ${tid}`
+      await audit(tx, tid, req.user.sub, 'payroll.reopen', 'tenant', tid, { mes, lancamentosApagados: apagados.length })
+      return reply.send({ ok: true, removed: apagados.length })
+    })
+  })
+}

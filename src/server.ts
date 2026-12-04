@@ -26,6 +26,8 @@ import { adminRoutes } from './modules/admin.js'
 import { skillRoutes } from './modules/skills.js'
 import { ledgerRoutes } from './modules/ledger.js'
 import { todayRoutes } from './modules/today.js'
+import { statementRoutes } from './modules/statements.js'
+import { payrollRoutes } from './modules/payroll.js'
 import { sql } from './lib/core.js'
 
 const app = Fastify({ logger: { level: process.env.NODE_ENV === 'production' ? 'warn' : 'info' } })
@@ -94,6 +96,8 @@ await app.register(adminRoutes, { prefix: '/api/v1' })
 await app.register(skillRoutes, { prefix: '/api/v1' })
 await app.register(ledgerRoutes, { prefix: '/api/v1' })
 await app.register(todayRoutes, { prefix: '/api/v1' })
+await app.register(statementRoutes, { prefix: '/api/v1' })
+await app.register(payrollRoutes, { prefix: '/api/v1' })
 await app.register(settingsRoutes, { prefix: '/api/v1' })
 await app.register(bulkRoutes, { prefix: '/api/v1' })
 await app.register(scanRoutes, { prefix: '/api/v1' })
