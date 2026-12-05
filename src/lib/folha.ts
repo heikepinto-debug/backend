@@ -50,7 +50,9 @@ export type Pessoa = {
   commission_department_id: string | null; commission_share: number | null; started_on: string | null; ended_on: string | null
   extras: { id: string; name: string; amount: number; on_payslip: boolean; category_id: string | null }[]
 }
-export type Entradas = { absences: string[]; granted: string[]; deficit_hours: number; items: Acerto[]; override_net: number | null; note: string | null }
+// Da conta-corrente (v120): o que a pessoa ainda deve de um adiantamento ou de um empréstimo, e quanto se quer abater neste mês.
+export type DaConta = { id: string; kind: 'advance' | 'loan'; label: string; saldo: number; pedido: number }
+export type Entradas = { absences: string[]; granted: string[]; deficit_hours: number; items: Acerto[]; override_net: number | null; note: string | null; conta?: DaConta[] }
 export const SEM_ENTRADAS: Entradas = { absences: [], granted: [], deficit_hours: 0, items: [], override_net: null, note: null }
 export type Contexto = {
   mes: string; regras: Regras; fechados: Set<string>
@@ -118,7 +120,15 @@ export function calcularPessoa(p: Pessoa, e: Entradas, c: Contexto) {
   const descAplicado = Math.min(descPedido, tecto)
   const porDescontar = n2(descPedido - descAplicado)
   const adiantado = soma(adiantamentos)
-  const liquido = n2(Math.max(0, bruto - descAplicado - adiantado))
+  // Conta-corrente: as prestações dos empréstimos cabem no que sobra do terço; os adiantamentos abatem por inteiro,
+  // até onde houver salário. O que não couber continua no saldo e volta a aparecer na folha seguinte.
+  let restoTerco = n2(tecto - descAplicado)
+  let resta = n2(Math.max(0, bruto - descAplicado - adiantado))
+  const cc = (e.conta || []).filter(x => x.saldo > 0).map(x => ({ ...x, pedido: n2(Math.max(0, Math.min(Number(x.pedido) || 0, x.saldo))), aplicado: 0 }))
+  for (const x of cc.filter(x => x.kind === 'loan')) { x.aplicado = n2(Math.max(0, Math.min(x.pedido, restoTerco, resta))); restoTerco = n2(restoTerco - x.aplicado); resta = n2(resta - x.aplicado) }
+  for (const x of cc.filter(x => x.kind === 'advance')) { x.aplicado = n2(Math.max(0, Math.min(x.pedido, resta))); resta = n2(resta - x.aplicado) }
+  const contaAbatido = soma(cc.map(x => ({ amount: x.aplicado })))
+  const liquido = n2(Math.max(0, bruto - descAplicado - adiantado - contaAbatido))
   if (adiantado > n2(bruto - descAplicado) + 0.004) avisos.push('Os adiantamentos passam do que há a pagar este mês. O que sobra não segue sozinho para o mês seguinte: junta-o lá como adiantamento.')
   const overrideNet = e.override_net == null ? null : n2(Number(e.override_net))
   const aPagar = overrideNet ?? liquido
@@ -140,7 +150,8 @@ export function calcularPessoa(p: Pessoa, e: Entradas, c: Contexto) {
     bruto,
     descontos: { pedidos, total: descPedido, tecto, aplicado: descAplicado, porDescontar },
     adiantamentos, adiantado,
-    liquido, overrideNet, aPagar, partes, extrasAParte, aParte,
+    conta: cc.map(x => ({ id: x.id, kind: x.kind, label: x.label, saldo: x.saldo, pedido: x.pedido, aplicado: x.aplicado, fica: n2(x.saldo - x.aplicado) })), contaAbatido,
+    liquido, overrideNet, aPagar, partes, extrasAParte, aParte, total: n2(aPagar + aParte),
     note: e.note, avisos,
   }
 }

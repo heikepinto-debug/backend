@@ -72,6 +72,17 @@ async function contexto(tx: any, tid: string, mes: string): Promise<Contexto & {
   return { mes, regras: lerRegras(json(t?.work_rules)), fechados: new Set(f.map((x: any) => x.day as string)), comissoes: await comissoesDoMes(tx, tid, mes),
            fechadosDoMes: f.map((x: any) => ({ day: x.day, name: x.name })), semFeriados: n === 0 }
 }
+// A conta-corrente de cada pessoa: o que lhe foi entregue, o que as folhas fechadas já abateram e o que falta.
+async function contaCorrente(tx: any, tid: string) {
+  const rows = await tx`
+    select a.id, a.staff_id, a.kind, a.amount, a.given_on::text as given_on, a.installment, a.note, a.ledger_entry_id,
+           coalesce((select sum(m.amount) from staff_advance_moves m where m.advance_id = a.id and m.tenant_id = ${tid}), 0) as abatido
+    from staff_advances a where a.tenant_id = ${tid} order by a.given_on, a.created_at`
+  return rows.map((a: any) => { const amount = Number(a.amount), abatido = Number(a.abatido)
+    return { id: a.id as string, staffId: a.staff_id as string, kind: a.kind as 'advance' | 'loan', amount, givenOn: a.given_on as string, installment: a.installment == null ? null : Number(a.installment),
+             note: a.note as string | null, launched: !!a.ledger_entry_id, repaid: n2(abatido), balance: n2(amount - abatido) } })
+}
+const rotuloConta = (a: { kind: string; givenOn: string; note: string | null }) => `${a.kind === 'loan' ? 'Empréstimo' : 'Adiantamento'} de ${a.givenOn.slice(8, 10)}/${a.givenOn.slice(5, 7)}${a.note ? ` (${a.note})` : ''}`
 function lerEntradas(r: any): Entradas {
   if (!r) return SEM_ENTRADAS
   const datas = (v: any) => (Array.isArray(v) ? v : []).map((d: any) => d instanceof Date ? d.toISOString().slice(0, 10) : String(d).slice(0, 10))
@@ -84,12 +95,20 @@ function lerEntradas(r: any): Entradas {
 async function folhaRascunho(tx: any, tid: string, mes: string) {
   const ctx = await contexto(tx, tid, mes)
   const todas = await pessoas(tx, tid)
-  const ent = await tx`select staff_id, absences::text[] as absences, granted::text[] as granted, deficit_hours, items, override_net, note
+  const ent = await tx`select staff_id, absences::text[] as absences, granted::text[] as granted, deficit_hours, items, override_net, note, advance_amounts
                        from payroll_inputs where tenant_id = ${tid} and month = ${mes}`
+  const cc = await contaCorrente(tx, tid)
   const porPessoa = new Map<string, any>(ent.map((r: any) => [r.staff_id, r]))
   const dias = diasDoMes(mes), primeiro = dias[0], ultimo = dias[dias.length - 1]
   const naFolha = todas.filter(p => (p.active || porPessoa.has(p.id)) && (!p.started_on || p.started_on <= ultimo) && (!p.ended_on || p.ended_on >= primeiro))
-  const people = naFolha.map(p => { const e = lerEntradas(porPessoa.get(p.id)); return { ...calcularPessoa(p, e, ctx), department: p.department, entradas: e } })
+  // entra na folha de um mês o que foi entregue até ao fim desse mês e ainda não está pago
+  const people = naFolha.map(p => {
+    const bruta = porPessoa.get(p.id), e0 = lerEntradas(bruta), escritos = (json(bruta?.advance_amounts) || {}) as Record<string, number>
+    const conta = cc.filter((a: any) => a.staffId === p.id && a.givenOn <= ultimo && a.balance > 0).map((a: any) => ({ id: a.id, kind: a.kind, label: rotuloConta(a), saldo: a.balance,
+      pedido: escritos[a.id] != null ? Number(escritos[a.id]) : (a.kind === 'loan' ? Math.min(a.installment ?? a.balance, a.balance) : a.balance) }))
+    const e = { ...e0, conta }
+    return { ...calcularPessoa(p, e, ctx), department: p.department, entradas: { ...e0, advanceAmounts: escritos } }
+  })
   // as partes da comissão de um departamento não podem somar mais de 100%
   const avisos: string[] = []
   const partes = new Map<string, number>()
@@ -110,6 +129,7 @@ export async function payrollRoutes(app: FastifyInstance) {
     const tid = req.user.tid
     return withTenant(tid, async (tx) => {
       const todas = await pessoas(tx, tid)
+      const cc = await contaCorrente(tx, tid)
       const deps = await tx`select id, name, commission_percent from departments where tenant_id = ${tid} and active = true order by sort_order, name`
       const cats = await tx`select id, name, group_name, coalesce(staff_cost, false) as staff_cost from ledger_categories
                             where tenant_id = ${tid} and flow = 'cost' and active = true order by sort_order, name`
@@ -117,7 +137,8 @@ export async function payrollRoutes(app: FastifyInstance) {
         staff: todas.map(p => ({ id: p.id, name: p.name, roleTitle: p.role_title, departmentId: p.department_id, department: p.department, baseSalary: p.base_salary,
           attendanceApplies: p.attendance_applies, commissionDepartmentId: p.commission_department_id, commissionShare: p.commission_share,
           startedOn: p.started_on, endedOn: p.ended_on, active: p.active,
-          extras: p.extras.map(x => ({ id: x.id, name: x.name, amount: x.amount, onPayslip: x.on_payslip, categoryId: x.category_id })) })),
+          extras: p.extras.map(x => ({ id: x.id, name: x.name, amount: x.amount, onPayslip: x.on_payslip, categoryId: x.category_id })),
+          advances: cc.filter((a: any) => a.staffId === p.id), owes: n2(cc.filter((a: any) => a.staffId === p.id).reduce((s: number, a: any) => s + a.balance, 0)) })),
         departments: deps.map((d: any) => ({ id: d.id, name: d.name, commissionPercent: d.commission_percent == null ? null : Number(d.commission_percent) })),
         categories: cats.map((c: any) => ({ id: c.id, name: c.name, group: c.group_name, staffCost: !!c.staff_cost })),
       }
@@ -199,6 +220,75 @@ export async function payrollRoutes(app: FastifyInstance) {
         where id = ${s.id} and tenant_id = ${tid}`
       if (d.extras) await gravarExtras(tx, tid, s.id, d.extras)
       await audit(tx, tid, req.user.sub, 'payroll.staff_update', 'staff', s.id, { campos: Object.keys(d) })
+      return reply.send({ ok: true })
+    })
+  })
+
+  // ── ADIANTAMENTOS E EMPRÉSTIMOS (v120) ──────────────────────
+  // Regista-se quando o dinheiro é entregue. launch = true lança-o já nas contas (em Salários, no dia e pelo meio
+  // da entrega): assim o custo com a pessoa fica inteiro, porque a folha depois paga-lhe menos. A folha de cada mês
+  // abate sozinha: o adiantamento por inteiro; o empréstimo à prestação, dentro do terço dos descontos.
+  const adiantIn = z.object({ staffId: z.string().uuid(), kind: z.enum(['advance', 'loan']), amount: z.number().finite().positive().max(1_000_000_000), date: z.string().regex(DIA),
+    method: z.enum(METODOS).optional(), installment: z.number().finite().positive().max(1_000_000_000).nullable().optional(), note: z.string().trim().max(120).nullable().optional(), launch: z.boolean().optional() })
+  app.post('/payroll/advances', { preHandler: [dono] }, async (req: any, reply) => {
+    const p = adiantIn.safeParse(req.body)
+    if (!p.success) return reply.code(400).send({ error: 'Escreve o valor e o dia em que entregaste o dinheiro.' })
+    const d = p.data, tid = req.user.tid
+    const e = erroDeData(d.date); if (e) return reply.code(400).send({ error: e })
+    if (d.launch !== false && !d.method) return reply.code(400).send({ error: 'Diz por onde saiu o dinheiro.' })
+    if (d.kind === 'loan' && d.installment && d.installment > d.amount) return reply.code(400).send({ error: 'A prestação não pode ser maior do que o empréstimo.' })
+    return withTenant(tid, async (tx) => {
+      const [s] = await tx`select s.id, s.name, s.department_id, (select active from departments dd where dd.id = s.department_id) as dep_on from staff s where s.id = ${d.staffId} and s.tenant_id = ${tid}`
+      if (!s) return reply.code(404).send({ error: 'Pessoa não encontrada' })
+      let lancId: string | null = null
+      if (d.launch !== false) {
+        const cats = await tx`select id, name, system_key, nature, coalesce(staff_cost, false) as staff_cost from ledger_categories where tenant_id = ${tid} and flow = 'cost' and active = true order by sort_order, name`
+        const cat = cats.find((c: any) => c.system_key === 'staff_salary') || cats.find((c: any) => c.staff_cost && c.nature === 'fixed') || cats.find((c: any) => c.staff_cost)
+        if (!cat) return reply.code(409).send({ error: 'Não encontro a categoria dos salários. Em Definições, marca qual é a categoria de «Salários e bónus».' })
+        const dep = s.department_id && s.dep_on ? s.department_id : null
+        const conf = await donoConfirma(tx, tid)
+        const [l] = await tx`
+          insert into ledger_entries (tenant_id, entry_date, department_id, is_transversal, category_id, category, payment_method, description, counterparty,
+            cost, revenue, source, created_by, pending_review, is_open, vat_included, validated, validated_at, validated_by, staff_id)
+          values (${tid}, ${d.date}, ${dep}, ${!dep}, ${cat.id}, ${cat.name}, ${d.method!}, ${d.kind === 'loan' ? 'Empréstimo' : 'Adiantamento de salário'}, ${s.name},
+            ${n2(d.amount)}, 0, 'advance', ${req.user.sub}, false, false, false, ${conf}, case when ${conf} then now() else null end, ${conf ? req.user.sub : null}, ${s.id}) returning id`
+        lancId = l.id
+      }
+      const [a] = await tx`insert into staff_advances (tenant_id, staff_id, kind, amount, given_on, installment, note, ledger_entry_id, created_by)
+        values (${tid}, ${s.id}, ${d.kind}, ${n2(d.amount)}, ${d.date}, ${d.kind === 'loan' ? (d.installment ?? null) : null}, ${d.note?.trim() || null}, ${lancId}, ${req.user.sub}) returning id`
+      await audit(tx, tid, req.user.sub, 'payroll.advance_create', 'staff', s.id, { tipo: d.kind, lancado: !!lancId })      // sem valores
+      return reply.code(201).send({ ok: true, id: a.id, entryId: lancId })
+    })
+  })
+  app.patch('/payroll/advances/:id', { preHandler: [dono] }, async (req: any, reply) => {
+    const p = z.object({ installment: z.number().finite().positive().max(1_000_000_000).nullable().optional(), note: z.string().trim().max(120).nullable().optional() }).safeParse(req.body)
+    if (!p.success || !UUID.test(req.params.id)) return reply.code(400).send({ error: 'Confirma o valor da prestação.' })
+    const d = p.data, tid = req.user.tid
+    return withTenant(tid, async (tx) => {
+      const [a] = await tx`select * from staff_advances where id = ${req.params.id} and tenant_id = ${tid}`
+      if (!a) return reply.code(404).send({ error: 'Não encontrado' })
+      if (a.kind !== 'loan' && d.installment != null) return reply.code(400).send({ error: 'Só um empréstimo tem prestação.' })
+      await tx`update staff_advances set installment = ${d.installment !== undefined ? d.installment : a.installment}, note = ${d.note !== undefined ? (d.note?.trim() || null) : a.note} where id = ${a.id} and tenant_id = ${tid}`
+      return reply.send({ ok: true })
+    })
+  })
+  // Apagar (engano): só enquanto nenhuma folha fechada lhe abateu nada. Leva consigo o lançamento que fez nas contas.
+  app.delete('/payroll/advances/:id', { preHandler: [dono] }, async (req: any, reply) => {
+    if (!UUID.test(req.params.id)) return reply.code(404).send({ error: 'Não encontrado' })
+    const tid = req.user.tid
+    return withTenant(tid, async (tx) => {
+      const [a] = await tx`select id, staff_id, ledger_entry_id from staff_advances where id = ${req.params.id} and tenant_id = ${tid}`
+      if (!a) return reply.code(404).send({ error: 'Não encontrado' })
+      const [{ n }] = await tx`select count(*)::int as n from staff_advance_moves where advance_id = ${a.id} and tenant_id = ${tid}`
+      if (n) return reply.code(409).send({ error: 'Uma folha fechada já abateu a este valor. Para o apagar, reabre primeiro essa folha.' })
+      if (a.ledger_entry_id) {
+        const [l] = await tx`select statement_line_id, receipt_path from ledger_entries where id = ${a.ledger_entry_id} and tenant_id = ${tid}`
+        if (l?.statement_line_id) return reply.code(409).send({ error: 'O lançamento desta entrega está conferido com o extracto. Desliga-o primeiro nos Extractos.' })
+        if (l?.receipt_path) { try { await supabase.storage.from(BUCKET).remove([l.receipt_path]) } catch {} }
+        await tx`delete from ledger_entries where id = ${a.ledger_entry_id} and tenant_id = ${tid}`
+      }
+      await tx`delete from staff_advances where id = ${a.id} and tenant_id = ${tid}`
+      await audit(tx, tid, req.user.sub, 'payroll.advance_delete', 'staff', a.staff_id, {})
       return reply.send({ ok: true })
     })
   })
@@ -300,7 +390,7 @@ export async function payrollRoutes(app: FastifyInstance) {
       const [man] = await tx`
         select count(*)::int as n, coalesce(sum(le.cost), 0) as valor
         from ledger_entries le join ledger_categories c on c.id = le.category_id
-        where le.tenant_id = ${tid} and le.ignored = false and le.cost > 0 and coalesce(c.staff_cost, false) = true and le.source <> 'payroll'
+        where le.tenant_id = ${tid} and le.ignored = false and le.cost > 0 and coalesce(c.staff_cost, false) = true and le.source not in ('payroll', 'advance')
           and coalesce(le.settled_on, le.entry_date) >= ${dias[0]}::date
           and coalesce(le.settled_on, le.entry_date) < (${dias[0]}::date + interval '2 months')::date`
       const fixos = await tx`
@@ -318,6 +408,7 @@ export async function payrollRoutes(app: FastifyInstance) {
     absences: z.array(z.string().regex(DIA)).max(31).optional(), granted: z.array(z.string().regex(DIA)).max(31).optional(),
     deficitHours: z.number().finite().min(0).max(400).optional(), items: z.array(acertoIn).max(20).optional(),
     overrideNet: dinheiro.nullable().optional(), note: z.string().trim().max(300).nullable().optional(),
+    advanceAmounts: z.record(z.string().uuid(), dinheiro).optional(),      // quanto abater neste mês de cada adiantamento ou empréstimo
   })
   app.put('/payroll/month/:month/staff/:staffId', { preHandler: [dono] }, async (req: any, reply) => {
     const mes = String(req.params.month || '')
@@ -333,7 +424,7 @@ export async function payrollRoutes(app: FastifyInstance) {
       if (!s) return reply.code(404).send({ error: 'Pessoa não encontrada' })
       const [run] = await tx`select 1 from payroll_runs where tenant_id = ${tid} and month = ${mes}`
       if (run) return reply.code(409).send({ error: `A folha de ${mesMin(mes)} já está fechada. Reabre-a para mudar.` })
-      const [ex] = await tx`select absences::text[] as absences, granted::text[] as granted, deficit_hours, items, override_net, note
+      const [ex] = await tx`select absences::text[] as absences, granted::text[] as granted, deficit_hours, items, override_net, note, advance_amounts
                             from payroll_inputs where tenant_id = ${tid} and month = ${mes} and staff_id = ${s.id}`
       const a = lerEntradas(ex)
       const faltas = [...new Set(tem('absences') ? d.absences! : a.absences)].sort()
@@ -342,11 +433,16 @@ export async function payrollRoutes(app: FastifyInstance) {
       const itens = tem('items') ? d.items!.map(i => ({ kind: i.kind, label: i.label, amount: n2(i.amount), ...(i.from ? { from: i.from } : {}) })) : a.items
       const v = { deficit: tem('deficitHours') ? n2(d.deficitHours!) : a.deficit_hours, over: tem('overrideNet') ? (d.overrideNet == null ? null : n2(d.overrideNet)) : a.override_net,
                   note: tem('note') ? (d.note?.trim() || null) : a.note }
+      const abates = tem('advanceAmounts') ? d.advanceAmounts! : ((json(ex?.advance_amounts) || {}) as Record<string, number>)
+      if (tem('advanceAmounts') && Object.keys(abates).length) {
+        const [{ n }] = await tx`select count(*)::int as n from staff_advances where tenant_id = ${tid} and staff_id = ${s.id} and id = any(${lista(Object.keys(abates))}::uuid[])`
+        if (n !== Object.keys(abates).length) return reply.code(400).send({ error: 'Esse adiantamento não é desta pessoa.' })
+      }
       await tx`
-        insert into payroll_inputs (tenant_id, month, staff_id, absences, granted, deficit_hours, items, override_net, note, updated_at)
-        values (${tid}, ${mes}, ${s.id}, ${lista(faltas)}::date[], ${lista(dados)}::date[], ${v.deficit}, ${JSON.stringify(itens)}::text::jsonb, ${v.over}, ${v.note}, now())
+        insert into payroll_inputs (tenant_id, month, staff_id, absences, granted, deficit_hours, items, override_net, note, advance_amounts, updated_at)
+        values (${tid}, ${mes}, ${s.id}, ${lista(faltas)}::date[], ${lista(dados)}::date[], ${v.deficit}, ${JSON.stringify(itens)}::text::jsonb, ${v.over}, ${v.note}, ${JSON.stringify(abates)}::text::jsonb, now())
         on conflict (tenant_id, month, staff_id) do update set absences = excluded.absences, granted = excluded.granted, deficit_hours = excluded.deficit_hours,
-          items = excluded.items, override_net = excluded.override_net, note = excluded.note, updated_at = now()`
+          items = excluded.items, override_net = excluded.override_net, note = excluded.note, advance_amounts = excluded.advance_amounts, updated_at = now()`
       return reply.send({ ok: true })
     })
   })
@@ -370,7 +466,7 @@ export async function payrollRoutes(app: FastifyInstance) {
       const [ja] = await tx`select 1 from payroll_runs where tenant_id = ${tid} and month = ${mes}`
       if (ja) return reply.code(409).send({ error: `A folha de ${mesMin(mes)} já está fechada.` })
       const { ctx, people, horasMes } = await folhaRascunho(tx, tid, mes)
-      const comValor = people.filter(p => p.aPagar > 0 || p.aParte > 0)
+      const comValor = people.filter(p => p.aPagar > 0 || p.aParte > 0 || p.contaAbatido > 0)
       if (!comValor.length) return reply.code(400).send({ error: 'Não há nada a pagar nesta folha. Escreve primeiro os salários em Pessoas.' })
       // as categorias dos salários e dos bónus: pela chave; senão, as que a oficina marcou como de pessoal
       const cats = await tx`select id, name, system_key, nature, coalesce(staff_cost, false) as staff_cost from ledger_categories
@@ -402,6 +498,10 @@ export async function payrollRoutes(app: FastifyInstance) {
           await lancar(p, catBon, p.partes.bonus, `${p.partes.bonusNome} de ${m}`)
           for (const x of p.extrasAParte) await lancar(p, (x.categoryId && cats.find((k: any) => k.id === x.categoryId)) || catSal, x.amount, `${x.name}, ${m}`)
         }
+      }
+      // o que esta folha abate aos adiantamentos e empréstimos (reabrir a folha apaga-o)
+      for (const p of people) for (const x of p.conta) {
+        if (x.aplicado > 0) await tx`insert into staff_advance_moves (tenant_id, advance_id, payroll_run_id, month, amount) values (${tid}, ${x.id}, ${run.id}, ${mes}, ${x.aplicado})`
       }
       // o que não coube no terço dos descontos segue para o mês seguinte
       const seg = mesSeguinte(mes)
@@ -441,6 +541,10 @@ export async function payrollRoutes(app: FastifyInstance) {
           await tx`update payroll_inputs set items = ${JSON.stringify(r.items.filter((i: any) => i?.from !== mes))}::text::jsonb, updated_at = now() where id = ${r.id} and tenant_id = ${tid}`
         }
       }
+      const [depois] = await tx`
+        select m2.month from staff_advance_moves m join staff_advance_moves m2 on m2.advance_id = m.advance_id and m2.tenant_id = ${tid} and m2.month > m.month
+        where m.tenant_id = ${tid} and m.payroll_run_id = ${run.id} order by m2.month desc limit 1`
+      if (depois) return reply.code(409).send({ error: `A folha de ${mesMin(depois.month)} já abateu ao mesmo adiantamento ou empréstimo. Reabre essa primeiro.` })
       const apagados = await tx`delete from ledger_entries where tenant_id = ${tid} and payroll_run_id = ${run.id} returning id, receipt_path`
       const recibos = apagados.map((x: any) => x.receipt_path).filter(Boolean)
       if (recibos.length) { try { await supabase.storage.from(BUCKET).remove(recibos) } catch {} }

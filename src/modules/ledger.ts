@@ -593,6 +593,9 @@ export async function contasDoMes(tx: any, tid: string, month: string) {
                receita: n2(receita), custosCarros: n2(custosCarros),
                lucro: n2(receita - custosCarros), despesasOficina: n2(despesasOficina), despesasFixas: n2(T.fixas),
                lucroLiquido: n2(receita - custosCarros - despesasOficina), internos: n2(internos),
+               // salários e bónus do mês (categorias de pessoal), e o que fica antes deles
+               pessoal: n2([...porDept.values()].reduce((x, v) => x + v.pessoal, 0)),
+               antesSalarios: n2(receita - custosCarros - despesasOficina + [...porDept.values()].reduce((x, v) => x + v.pessoal, 0)),
                // custos repartidos: o que pesou neste mês e o que se pagou neste mês para repartir
                amortizado: n2(amortizado), pagoRepartir: n2(pagoRepartir) },
     trend,
@@ -989,9 +992,10 @@ export async function ledgerRoutes(app: FastifyInstance) {
       }
       if (cat) { const erro = validar(cat, merged); if (erro) return reply.code(400).send({ error: erro }) }
       // Feito pela folha de salários (v119): o valor e a categoria mudam-se na folha, reabrindo-a. O dia, o meio, o departamento e o «pago» mudam-se aqui.
-      if (ex.source === 'payroll' && (Math.abs(merged.cost - Number(ex.cost)) > 0.004 || merged.revenue !== 0 || (cat?.id ?? null) !== ex.category_id || !!v('ignored', 'ignored')
+      if ((ex.source === 'payroll' || ex.source === 'advance') && (Math.abs(merged.cost - Number(ex.cost)) > 0.004 || merged.revenue !== 0 || (cat?.id ?? null) !== ex.category_id || !!v('ignored', 'ignored')
           || !!d.jobOrderId || Number(v('spreadMonths', 'spread_months')) >= 2 || !!v('vatIncluded', 'vat_included')))
-        return reply.code(409).send({ error: 'Este lançamento vem da folha de salários. Para mudar o valor ou a categoria, reabre a folha em Salários.' })
+        return reply.code(409).send({ error: ex.source === 'advance' ? 'Este lançamento vem de um adiantamento ou empréstimo. Para mudar o valor, apaga-o e regista-o de novo em Salários → Pessoas.'
+          : 'Este lançamento vem da folha de salários. Para mudar o valor ou a categoria, reabre a folha em Salários.' })
       // Ligado a uma linha do extracto: o valor novo tem de continuar a caber nela, e não volta a «por pagar».
       if (ex.statement_line_id && !v('ignored', 'ignored')) {
         const novo = merged.revenue - merged.cost, antigo = Number(ex.revenue) - Number(ex.cost)
@@ -1064,6 +1068,7 @@ export async function ledgerRoutes(app: FastifyInstance) {
         if (ex.created_by !== req.user.sub || ex.source !== 'app') return reply.code(404).send({ error: 'Lançamento não encontrado' })
         if (!ex.pending_review) return reply.code(409).send({ error: 'Este lançamento já foi confirmado. Só o dono o pode apagar.' })
       }
+      if (ex.source === 'advance') return reply.code(409).send({ error: 'Este lançamento vem de um adiantamento ou empréstimo. Apaga-o em Salários → Pessoas.' })
       if (ex.source === 'payroll') return reply.code(409).send({ error: 'Este lançamento vem da folha de salários. Para o tirar das contas, reabre a folha em Salários.' })
       if (ex.receipt_path) { try { await supabase.storage.from(BUCKET).remove([ex.receipt_path]) } catch {} }
       await tx`delete from ledger_entries where id = ${req.params.id} and tenant_id = ${req.user.tid}`
@@ -1268,6 +1273,42 @@ export async function ledgerRoutes(app: FastifyInstance) {
     const q = req.query as any
     const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(q.month || '') ? q.month : new Date().toISOString().slice(0, 7)
     return withTenant(req.user.tid, (tx) => contasDoMes(tx, req.user.tid, month))
+  })
+
+  // ── O ANO (v121, só o dono): a saúde da oficina, mês a mês e acumulada ──
+  // Cada mês sai da mesma conta das Contas do mês (para os números baterem sempre). Os meses
+  // que ainda não chegaram vêm vazios. O que está por receber e por pagar é o de agora.
+  app.get('/ledger/year', { preHandler: [guard('pricing:manage')] }, async (req: any) => {
+    const hoje = new Date().toISOString().slice(0, 10), esteMes = hoje.slice(0, 7)
+    const y = /^\d{4}$/.test((req.query as any)?.year || '') ? Number((req.query as any).year) : Number(hoje.slice(0, 4))
+    const tid = req.user.tid
+    const n2 = (x: number) => Math.round(x * 100) / 100
+    return withTenant(tid, async (tx) => {
+      const months: any[] = []
+      let acum = 0, agora: any = null
+      for (let m = 1; m <= 12; m++) {
+        const mes = `${y}-${String(m).padStart(2, '0')}`
+        if (mes > esteMes) { months.push({ month: mes, futuro: true }); continue }
+        const c = await contasDoMes(tx, tid, mes); const R = c.results
+        if (mes === esteMes) agora = c
+        acum = n2(acum + R.lucroLiquido)
+        months.push({ month: mes, futuro: false, aCorrer: mes === esteMes, temDados: R.entrou !== 0 || R.saiu !== 0 || R.receita !== 0 || R.despesasOficina !== 0 || R.custosCarros !== 0,
+          entrou: R.entrou, receita: R.receita, custosCarros: R.custosCarros, despesas: n2(R.despesasOficina - R.pessoal), antesSalarios: R.antesSalarios, pessoal: R.pessoal,
+          lucroLiquido: R.lucroLiquido, acumulado: acum })
+      }
+      if (!agora) agora = await contasDoMes(tx, tid, esteMes)
+      const com = months.filter(m => !m.futuro)
+      const soma = (k: string) => n2(com.reduce((a, m) => a + (m[k] || 0), 0))
+      const [{ deve }] = await tx`
+        select coalesce(sum(a.amount - coalesce((select sum(mv.amount) from staff_advance_moves mv where mv.advance_id = a.id and mv.tenant_id = ${tid}), 0)), 0) as deve
+        from staff_advances a where a.tenant_id = ${tid}`
+      const [{ primeiro }] = await tx`select to_char(min(coalesce(settled_on, entry_date)), 'YYYY') as primeiro from ledger_entries where tenant_id = ${tid} and ignored = false and is_open = false`
+      const receita = soma('receita'), lucro = soma('lucroLiquido')
+      return { year: y, firstYear: primeiro ? Number(primeiro) : y, thisYear: Number(hoje.slice(0, 4)), months,
+        totals: { entrou: soma('entrou'), receita, custosCarros: soma('custosCarros'), despesas: soma('despesas'), antesSalarios: soma('antesSalarios'), pessoal: soma('pessoal'),
+                  lucroLiquido: lucro, margem: receita > 0 ? Math.round(lucro / receita * 1000) / 10 : null, mesesComDados: com.filter(m => m.temDados).length },
+        pendentes: { aReceber: agora.aReceber.total, aPagar: agora.aPagar.total, pessoalDeve: n2(Number(deve)) } }
+    })
   })
 
   // ── Factura / recibo (foto) ─────────────────────────────────
