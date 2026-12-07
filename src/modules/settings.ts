@@ -138,7 +138,7 @@ export async function settingsRoutes(app: FastifyInstance) {
   // ── DEFINIÇÕES DA OFICINA ───────────────────────────────────
   app.get('/settings/workshop', { preHandler: [guard('config:manage')] }, async (req: any) => {
     return withTenant(req.user.tid, async (tx) => {
-      const [t] = await tx`select name, nuit, phone, email, address, brand_primary_color, diag_authorization_on, allow_third_party_signer, stale_days, scan_required, labor_rate, quote_reminders, vat_rate, ppi_require_states, ppi_evidence,
+      const [t] = await tx`select name, nuit, phone, email, address, brand_primary_color, diag_authorization_on, allow_third_party_signer, stale_days, scan_required, pay_before_delivery, booking_expiry_days, quote_vat_default, labor_rate, quote_reminders, vat_rate, ppi_require_states, ppi_evidence,
                                   warranty_labor_days, warranty_labor_km, warranty_parts_months
                            from tenants where id = ${req.user.tid}`
       return { workshop: t }
@@ -152,6 +152,9 @@ export async function settingsRoutes(app: FastifyInstance) {
       email: z.string().trim().max(160).nullable().optional(), address: z.string().trim().max(300).nullable().optional(),
       brandColor: z.string().regex(/^#[0-9a-fA-F]{6}$/, 'Cor inválida'),
       diagAuthorizationOn: z.boolean(), allowThirdPartySigner: z.boolean(), staleDays: z.number().int().min(1).max(60).optional(), scanRequired: z.boolean().optional(),
+      payBeforeDelivery: z.boolean().optional(),      // só se entrega com o pagamento confirmado (ou com autorização do dono)
+      bookingExpiryDays: z.number().int().min(1).max(365).optional(),      // ao fim de quantos dias por tratar uma marcação sai da lista
+      quoteVatDefault: z.boolean().optional(),      // os orçamentos começam com IVA (cada um pode mudar) (v123)
       laborRate: z.number().min(0).max(1_000_000).optional(), vatRate: z.number().min(0).max(50).optional(),
       ppiRequireStates: z.boolean().optional(), ppiEvidence: z.enum(['none', 'bad', 'bad_fair']).optional(), quoteReminders: z.array(z.string().trim().min(2).max(60)).max(12).optional(),
       // Garantia que a oficina dá. null ou 0 = não indicar. Sem estes campos no pedido, fica como está.
@@ -172,6 +175,9 @@ export async function settingsRoutes(app: FastifyInstance) {
                diag_authorization_on = ${d.diagAuthorizationOn}, allow_third_party_signer = ${d.allowThirdPartySigner},
                stale_days = coalesce(${d.staleDays ?? null}, stale_days),
                scan_required = coalesce(${d.scanRequired ?? null}, scan_required),
+               pay_before_delivery = coalesce(${d.payBeforeDelivery ?? null}, pay_before_delivery),
+               booking_expiry_days = coalesce(${d.bookingExpiryDays ?? null}, booking_expiry_days),
+               quote_vat_default = coalesce(${d.quoteVatDefault ?? null}, quote_vat_default),
                labor_rate = coalesce(${d.laborRate ?? null}, labor_rate),
                vat_rate = coalesce(${d.vatRate ?? null}, vat_rate),
                ppi_require_states = coalesce(${d.ppiRequireStates ?? null}, ppi_require_states),

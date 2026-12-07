@@ -8,7 +8,8 @@
 // ============================================================
 import { FastifyInstance } from 'fastify'
 import { withTenant, can } from '../lib/core.js'
-import { quoteLinesTotal, comIva } from './quote.js'
+import { pagamentoDoCarro } from './os.js'
+import { expirarMarcacoes } from '../lib/marcacoes.js'
 
 export async function todayRoutes(app: FastifyInstance) {
   app.get('/today', async (req: any, reply) => {
@@ -19,6 +20,8 @@ export async function todayRoutes(app: FastifyInstance) {
     const dono = can(perms, 'pricing:manage')
 
     return withTenant(tid, async (tx) => {
+      // As marcações que passaram o prazo sem serem tratadas saem das listas (v122).
+      await expirarMarcacoes(tx, tid)
       // Carros na oficina, já com a fase "humana" calculada.
       const cars = await tx`
         select jo.id, jo.number, jo.status, jo.payment_status, jo.diag_submitted_by,
@@ -64,15 +67,12 @@ export async function todayRoutes(app: FastifyInstance) {
       // Prontos e por cobrar.
       if (can(perms, 'payment:register')) {
         const lista = cars.filter((r: any) => fase(r) === 'ready' && r.payment_status !== 'paid')
+        // o total de cada carro como o orçamento o dá: com IVA só nos que levam IVA (v123)
         let total: number | null = null
         if (lista.length) {
-          const ids = lista.map((r: any) => r.id)
-          const [t] = await tx`
-            select coalesce((select sum(coalesce(s.price,0)) from job_services s
-                             where s.job_order_id = any(${ids}) and s.tenant_id = ${tid} and s.status <> 'not_done'),0)
-                 + coalesce((select sum(coalesce(i.price,0)) from job_service_items i join job_services s on s.id = i.job_service_id
-                             where s.job_order_id = any(${ids}) and s.tenant_id = ${tid} and s.status <> 'not_done'),0) as total`
-          total = await comIva(tx, tid, Number(t?.total || 0) + await quoteLinesTotal(tx, tid, ids))
+          total = 0
+          for (const r of lista) total += (await pagamentoDoCarro(tx, tid, r.id))?.total || 0
+          total = Math.round(total * 100) / 100
         }
         add('collect', lista, { total })
       }

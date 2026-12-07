@@ -26,10 +26,25 @@ const ENVIADO = 'O orçamento já foi enviado ao cliente. Para mexer nos valores
 const n2 = (v: any) => Math.round((Number(v) || 0) * 100) / 100
 const VIAS = ['WhatsApp', 'Telefone', 'Presencial', 'Email', 'Outro']
 
+// O IVA de um carro (v123). Nem todo o trabalho é cobrado com IVA: cada orçamento diz se leva
+// (job_orders.charge_vat); enquanto ninguém disser, segue o que a oficina escolheu em Definições
+// (tenants.quote_vat_default). Uma oficina com a taxa a zero nunca cobra.
+//   cobra        este carro leva IVA
+//   taxa         a taxa a aplicar a este carro (0 se não leva)
+//   taxaOficina  a taxa da oficina, leve o carro IVA ou não
+export async function ivaDoCarro(tx: any, tid: string, joId: string): Promise<{ cobra: boolean; taxa: number; taxaOficina: number }> {
+  const [r] = await tx`select t.vat_rate, t.quote_vat_default, jo.charge_vat
+                       from job_orders jo join tenants t on t.id = jo.tenant_id where jo.id = ${joId} and jo.tenant_id = ${tid}`
+  const taxaOficina = Number(r?.vat_rate || 0)
+  const cobra = taxaOficina > 0 && ((r?.charge_vat ?? r?.quote_vat_default ?? true) === true)
+  return { cobra, taxa: cobra ? taxaOficina : 0, taxaOficina }
+}
+
 // Monta o orçamento vivo de um carro: serviços (mão-de-obra), peças, outras
 // linhas, total, e o que ainda falta para poder ser enviado.
 export async function buildQuote(tx: any, tid: string, joId: string) {
   const [t] = await tx`select labor_rate, quote_reminders, vat_rate from tenants where id = ${tid}`
+  const iva = await ivaDoCarro(tx, tid, joId)
   const services = await tx`
     select s.id, s.type_name, s.price, s.labor_hours, s.labor_rate, s.status, s.cause_id, s.outsourced
     from job_services s where s.job_order_id = ${joId} and s.tenant_id = ${tid} and s.status <> 'not_done' order by s.created_at`
@@ -52,9 +67,10 @@ export async function buildQuote(tx: any, tid: string, joId: string) {
   for (const s of services as any[]) total += Number(s.price) || 0
   for (const i of items as any[]) total += Number(i.price) || 0
   for (const l of lines as any[]) if (!l.skipped) total += Number(l.amount) || 0
-  // Os preços dão-se sempre sem IVA; o IVA soma-se no fim (taxa da oficina).
-  const vatRate = Number(t?.vat_rate || 0), subtotal = n2(total), vat = n2(subtotal * vatRate / 100)
-  return { laborRate: Number(t?.labor_rate || 0), reminders, services, items, lines, pending, subtotal, vatRate, vat, total: n2(subtotal + vat) }
+  // Os preços dão-se sempre sem IVA; o IVA soma-se no fim — se este orçamento levar IVA (vatRate fica a 0 se não leva).
+  const vatRate = iva.taxa, subtotal = n2(total), vat = n2(subtotal * vatRate / 100)
+  return { laborRate: Number(t?.labor_rate || 0), reminders, services, items, lines, pending, subtotal, vatRate, vat, total: n2(subtotal + vat),
+           chargeVat: iva.cobra, workshopVatRate: iva.taxaOficina }
 }
 
 // Soma das outras linhas do orçamento (para o total a cobrar).
@@ -64,11 +80,6 @@ export async function quoteLinesTotal(tx: any, tid: string, joIds: string[]): Pr
   return Number(r?.t || 0)
 }
 
-// Junta o IVA da oficina a um valor sem IVA (para o total a cobrar).
-export async function comIva(tx: any, tid: string, semIva: number): Promise<number> {
-  const [t] = await tx`select vat_rate from tenants where id = ${tid}`
-  return n2(semIva * (1 + Number(t?.vat_rate || 0) / 100))
-}
 
 const joDe = (tx: any, tid: string, joId: string) => tx`select id, number, status from job_orders where id = ${joId} and tenant_id = ${tid}`
 
@@ -169,9 +180,35 @@ export async function quoteRoutes(app: FastifyInstance) {
     })
   })
 
+  // ── Este orçamento leva IVA? (v123) ─────────────────────────
+  // Só o dono. Enquanto o orçamento está com o cliente não se mexe (como nos preços); depois de pago também não.
+  app.post('/os/:joId/quote/vat', { preHandler: [guard('pricing:manage')] }, async (req: any, reply) => {
+    const b = z.object({ charge: z.boolean() }).safeParse(req.body)
+    if (!b.success) return reply.code(400).send({ error: 'Diz se este orçamento leva IVA.' })
+    const { joId } = req.params
+    return withTenant(req.user.tid, async (tx) => {
+      const [jo] = await tx`select id, number, status, payment_status from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
+      if (!jo) return reply.code(404).send({ error: 'Carro não encontrado' })
+      if (jo.status === 'quote_sent') return reply.code(409).send({ error: ENVIADO })
+      if (jo.status === 'cancelled') return reply.code(409).send({ error: 'Este carro foi arquivado.' })
+      if (jo.payment_status === 'paid') return reply.code(409).send({ error: 'Este carro já está pago. Para mudar o IVA, desmarca primeiro o pagamento.' })
+      const antes = await ivaDoCarro(tx, req.user.tid, joId)
+      if (!(antes.taxaOficina > 0)) return reply.code(409).send({ error: 'A oficina tem a taxa de IVA a zero (Definições): nenhum orçamento leva IVA.' })
+      await tx`update job_orders set charge_vat = ${b.data.charge}, updated_at = now() where id = ${joId} and tenant_id = ${req.user.tid}`
+      await audit(tx, req.user.tid, req.user.sub, 'quote.vat', 'job_order', joId, { number: jo.number, comIva: b.data.charge })
+      const q = await buildQuote(tx, req.user.tid, joId)
+      return reply.send({ ok: true, chargeVat: q.chargeVat, subtotal: q.subtotal, vat: q.vat, total: q.total })
+    })
+  })
+
   // ── Enviar ao cliente: grava a versão ───────────────────────
+  // (v123) Com { approved: true } grava a versão já como aprovada: o cliente disse que sim ali mesmo, ao balcão
+  // ou ao telefone, e o dono não tem de «enviar» primeiro para depois «registar a resposta».
   app.post('/os/:joId/quote/send', { preHandler: [guard('pricing:manage')] }, async (req: any, reply) => {
     const { joId } = req.params
+    const b = z.object({ approved: z.boolean().optional(), via: z.string().trim().max(40).optional() }).safeParse(req.body || {})
+    if (!b.success) return reply.code(400).send({ error: 'Dados inválidos' })
+    const jaAprovado = b.data.approved === true, via = b.data.via || 'Presencial'
     return withTenant(req.user.tid, async (tx) => {
       const [jo] = await joDe(tx, req.user.tid, joId)
       if (!jo) return reply.code(404).send({ error: 'Carro não encontrado' })
@@ -179,13 +216,16 @@ export async function quoteRoutes(app: FastifyInstance) {
       const q = await buildQuote(tx, req.user.tid, joId)
       if (q.pending.length) return reply.code(400).send({ error: 'O orçamento ainda não está completo.', pending: q.pending })
       const [{ v }] = await tx`select coalesce(max(version), 0) + 1 as v from job_quotes where job_order_id = ${joId} and tenant_id = ${req.user.tid}`
-      const snapshot = { laborRate: q.laborRate, services: q.services, items: q.items, lines: q.lines, subtotal: q.subtotal, vatRate: q.vatRate, vat: q.vat }
-      await tx`insert into job_quotes (tenant_id, job_order_id, version, status, total, snapshot, sent_by)
-               values (${req.user.tid}, ${joId}, ${v}, 'sent', ${q.total}, ${JSON.stringify(snapshot)}::jsonb, ${req.user.sub})`
-      await tx`update job_orders set status = 'quote_sent', updated_at = now() where id = ${joId} and tenant_id = ${req.user.tid}`
-      await tx`insert into jo_state_log (tenant_id, job_order_id, from_status, to_status, changed_by) values (${req.user.tid}, ${joId}, 'awaiting_quote', 'quote_sent', ${req.user.sub})`
-      await audit(tx, req.user.tid, req.user.sub, 'quote.send', 'job_order', joId, { number: jo.number, versao: v, total: q.total })
-      return reply.send({ ok: true, version: v, total: q.total })
+      const snapshot = { laborRate: q.laborRate, services: q.services, items: q.items, lines: q.lines, subtotal: q.subtotal, vatRate: q.vatRate, vat: q.vat,
+                         chargeVat: q.chargeVat, workshopVatRate: q.workshopVatRate }
+      const novo = jaAprovado ? 'approved' : 'quote_sent'
+      await tx`insert into job_quotes (tenant_id, job_order_id, version, status, total, snapshot, sent_by, decided_by, decided_at, decided_via)
+               values (${req.user.tid}, ${joId}, ${v}, ${jaAprovado ? 'approved' : 'sent'}, ${q.total}, ${JSON.stringify(snapshot)}::jsonb, ${req.user.sub},
+                       ${jaAprovado ? req.user.sub : null}, ${jaAprovado ? tx`now()` : null}, ${jaAprovado ? via : null})`
+      await tx`update job_orders set status = ${novo}::jo_status, updated_at = now() where id = ${joId} and tenant_id = ${req.user.tid}`
+      await tx`insert into jo_state_log (tenant_id, job_order_id, from_status, to_status, changed_by) values (${req.user.tid}, ${joId}, 'awaiting_quote', ${novo}, ${req.user.sub})`
+      await audit(tx, req.user.tid, req.user.sub, jaAprovado ? 'quote.approved' : 'quote.send', 'job_order', joId, { number: jo.number, versao: v, total: q.total, ...(jaAprovado ? { via, numSoPasso: true } : {}) })
+      return reply.send({ ok: true, version: v, total: q.total, approved: jaAprovado })
     })
   })
 
@@ -328,9 +368,11 @@ function quotePdf(d: any): Promise<Buffer> {
         doc.font('Helvetica').fontSize(10.5).fillColor('#14181F').text('Subtotal (sem IVA)', M, y).text(mt(d.subtotal), R - 200, y, { width: 200, align: 'right' }); y += 17
         doc.text(`IVA (${Number(d.vatRate).toLocaleString('pt-PT')}%)`, M, y).text(mt(d.vat), R - 200, y, { width: 200, align: 'right' }); y += 20
       }
-      doc.font('Helvetica-Bold').fontSize(13).fillColor('#14181F').text(d.vatRate ? 'Total com IVA' : 'Total', M, y).text(mt(d.total), R - 200, y, { width: 200, align: 'right' })
+      // a oficina cobra IVA mas este orçamento não leva: diz-se, para o cliente não ficar na dúvida
+      const semIva = !d.vatRate && Number(d.workshopVatRate) > 0
+      doc.font('Helvetica-Bold').fontSize(13).fillColor('#14181F').text(d.vatRate ? 'Total com IVA' : semIva ? 'Total (sem IVA)' : 'Total', M, y).text(mt(d.total), R - 200, y, { width: 200, align: 'right' })
       y += 30
-      doc.font('Helvetica').fontSize(8.5).fillColor('#666').text(clean('Valores em meticais. Trabalhos ou peças adicionais que venham a ser necessários são orçamentados à parte e só avançam com a sua aprovação.'), M, y, { width: R - M })
+      doc.font('Helvetica').fontSize(8.5).fillColor('#666').text(clean((semIva ? 'Valores em meticais, sem IVA.' : 'Valores em meticais.') + ' Trabalhos ou peças adicionais que venham a ser necessários são orçamentados à parte e só avançam com a sua aprovação.'), M, y, { width: R - M })
       doc.end()
     } catch (e) { reject(e) }
   })

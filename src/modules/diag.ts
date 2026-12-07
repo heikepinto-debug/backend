@@ -53,6 +53,7 @@ export async function queixasSemCausa(tx: any, tid: string, joId: string): Promi
     select count(*)::int as n from problems p
     where p.job_order_id = ${joId} and p.tenant_id = ${tid}
       and p.status not in ('converted', 'dismissed')
+      and p.kind <> 'request'                      -- o que o cliente pede não é uma avaria: não tem causa (v123)
       and coalesce(p.no_cause_reason, '') = ''
       and not exists (select 1 from diag_cause_problems l where l.problem_id = p.id)`
   return n
@@ -207,6 +208,28 @@ export async function diagRoutes(app: FastifyInstance) {
       await tx`update problems set no_cause_reason = ${reason || null}, updated_at = now() where id = ${p.id} and tenant_id = ${req.user.tid}`
       await tx`update job_orders set updated_at = now() where id = ${p.job_order_id} and tenant_id = ${req.user.tid}`
       return reply.send({ ok: true })
+    })
+  })
+
+  // É um pedido ou uma queixa? (v123) Um pedido («quer Stage 1», «trocar as pastilhas») não é uma avaria:
+  // não precisa de causa. Quem está a diagnosticar pode corrigir o que veio mal classificado da entrada.
+  app.post('/os/problems/:pid/kind', { preHandler: [guard('reception:read')] }, async (req: any, reply) => {
+    const kind = String((req.body as any)?.kind || '')
+    if (!['complaint', 'request'].includes(kind)) return reply.code(400).send({ error: 'Diz se é um pedido ou uma queixa.' })
+    return withTenant(req.user.tid, async (tx) => {
+      const [p] = await tx`select p.id, p.job_order_id, p.kind, jo.status from problems p join job_orders jo on jo.id = p.job_order_id
+                           where p.id = ${req.params.pid} and p.tenant_id = ${req.user.tid}`
+      if (!p) return reply.code(404).send({ error: 'Queixa não encontrada' })
+      if (!emDiag(p.status)) return reply.code(409).send({ error: FECHADO })
+      if (kind === 'request') {
+        const [l] = await tx`select 1 from diag_cause_problems where problem_id = ${p.id} and tenant_id = ${req.user.tid} limit 1`
+        if (l) return reply.code(409).send({ error: 'Esta queixa já tem uma causa ligada. Tira-lhe primeiro a causa.' })
+        await tx`update problems set kind = 'request', no_cause_reason = null, updated_at = now() where id = ${p.id} and tenant_id = ${req.user.tid}`
+      } else {
+        await tx`update problems set kind = 'complaint', updated_at = now() where id = ${p.id} and tenant_id = ${req.user.tid}`
+      }
+      await tx`update job_orders set updated_at = now() where id = ${p.job_order_id} and tenant_id = ${req.user.tid}`
+      return reply.send({ ok: true, kind })
     })
   })
 }

@@ -7,7 +7,9 @@
 // ============================================================
 import { syncCarPaymentToLedger } from './ledger.js'
 import { loadDiag, queixasSemCausa } from './diag.js'
-import { quoteLinesTotal, comIva } from './quote.js'
+import { quoteLinesTotal, ivaDoCarro } from './quote.js'
+import { expirarMarcacoes } from '../lib/marcacoes.js'
+import { abrirOS, carroDirecto, reabrirQC } from '../lib/fluxo.js'
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { withTenant, audit, can, supabase, BUCKET } from '../lib/core.js'
@@ -24,10 +26,51 @@ async function logState(tx: any, tid: string, joId: string, from: string | null,
     values (${tid}, ${joId}, ${from}, ${to}, ${by})`
 }
 
+// ── O pagamento de um carro, visto de quem entrega (v122) ────
+// total     o que o cliente paga pelo orçamento — com IVA, se este carro levar IVA (v123: ivaDoCarro)
+// recebido  o que já entrou por recebimentos lançados para este carro (um sinal, por exemplo)
+// falta     o que ainda há a pagar
+// quitado   o pagamento foi confirmado na entrega, ou os recebimentos já cobrem o total
+// podeSair  a oficina não exige pagamento antes da entrega, ou está quitado, ou o dono autorizou
+export async function pagamentoDoCarro(tx: any, tid: string, joId: string) {
+  const [jo] = await tx`
+    select jo.status, jo.payment_status, jo.paid_amount, jo.paid_method, jo.paid_at, jo.unpaid_delivery_ok, jo.unpaid_delivery_at, jo.unpaid_delivery_note,
+           u.full_name as unpaid_delivery_by_name
+    from job_orders jo left join users u on u.id = jo.unpaid_delivery_by
+    where jo.id = ${joId} and jo.tenant_id = ${tid}`
+  if (!jo) return null
+  const svcs = await tx`select coalesce(price,0) as price from job_services where job_order_id = ${joId} and tenant_id = ${tid} and status <> 'not_done'`
+  const items = await tx`select coalesce(i.price,0) as price from job_service_items i
+    join job_services s on s.id = i.job_service_id
+    where s.job_order_id = ${joId} and s.tenant_id = ${tid} and s.status <> 'not_done'`
+  let net = 0
+  for (const x of svcs) net += Number(x.price) || 0
+  for (const x of items) net += Number(x.price) || 0
+  net += await quoteLinesTotal(tx, tid, [joId])                  // outras linhas do orçamento (consumíveis, diagnóstico…)
+  net = Math.round(net * 100) / 100
+  const iva = await ivaDoCarro(tx, tid, joId)
+  const total = Math.round(net * (1 + iva.taxa / 100) * 100) / 100    // com IVA, se este orçamento levar
+  const [t] = await tx`select pay_before_delivery from tenants where id = ${tid}`
+  const [r] = await tx`
+    select coalesce(sum(le.revenue), 0) as v from ledger_entries le
+    where le.tenant_id = ${tid} and le.job_order_id = ${joId} and le.source <> 'os' and le.ignored = false and le.is_open = false and le.revenue > 0`
+  const recebido = Math.round(Number(r?.v || 0) * 100) / 100
+  const pago = jo.payment_status === 'paid'
+  const quitado = pago || (total > 0 && total - recebido <= 1)
+  const falta = quitado ? 0 : Math.round(Math.max(0, total - recebido) * 100) / 100
+  const regra = t?.pay_before_delivery !== false
+  return { status: jo.status as string, net, total, vatRate: iva.taxa, chargeVat: iva.cobra, workshopVatRate: iva.taxaOficina, recebido, falta, pago, quitado, regra,
+    unpaidOk: !!jo.unpaid_delivery_ok, unpaidBy: (jo.unpaid_delivery_by_name as string | null) ?? null, unpaidAt: jo.unpaid_delivery_at ?? null, unpaidNote: (jo.unpaid_delivery_note as string | null) ?? null,
+    podeSair: !regra || quitado || !!jo.unpaid_delivery_ok,
+    paymentStatus: (jo.payment_status as string | null) || 'unpaid', paidAmount: jo.paid_amount ?? null, paidMethod: jo.paid_method ?? null, paidAt: jo.paid_at ?? null }
+}
+const mt = (v: number) => v.toLocaleString('pt-PT', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' MT'
+
 export async function osRoutes(app: FastifyInstance) {
   // ── Resumo para o painel inicial (números de relance) ───────
   app.get('/dashboard/summary', { preHandler: [guard('reception:read')] }, async (req: any) => {
     return withTenant(req.user.tid, async (tx) => {
+      await expirarMarcacoes(tx, req.user.tid)
       const [counts] = await tx`
         select
           count(*) filter (where status not in ('draft','delivered','cancelled'))::int as in_shop,
@@ -137,18 +180,11 @@ export async function osRoutes(app: FastifyInstance) {
             code: 'ENTRY_INCOMPLETE',
           })
 
-        // puxa as queixas do cliente como problemas iniciais
-        const intentions = typeof jo.intentions === 'string' ? JSON.parse(jo.intentions) : (jo.intentions || [])
-        let order = 0
-        for (const it of intentions) {
-          const text = typeof it === 'string' ? it : (it?.text || it?.description || String(it))
-          await tx`insert into problems (tenant_id, job_order_id, description, origin, sort_order, created_by)
-            values (${req.user.tid}, ${joId}, ${text}, 'customer', ${order++}, ${req.user.sub})`
-        }
-        await tx`update job_orders set status = 'in_diagnosis', os_opened_at = now(), os_opened_by = ${req.user.sub}, updated_at = now() where id = ${joId} and tenant_id = ${req.user.tid}`
-        await logState(tx, req.user.tid, joId, jo.status, 'in_diagnosis', req.user.sub)
-        await audit(tx, req.user.tid, req.user.sub, 'os.start', 'job_order', joId, { number: jo.number })
-        return reply.code(201).send({ ok: true })
+        // Um carro que vem só para serviços directos vai logo para o orçamento; os outros entram em
+        // diagnóstico, com as queixas do cliente na lista (v123: lib/fluxo.ts).
+        const novo = await abrirOS(tx, req.user.tid, joId, req.user.sub)
+        if (!novo) return reply.code(409).send({ error: 'Este carro já não está à espera de começar.' })
+        return reply.code(201).send({ ok: true, status: novo })
       })
     } catch (e: any) {
       app.log.error({ err: e, joId }, 'os start failed')
@@ -193,7 +229,7 @@ export async function osRoutes(app: FastifyInstance) {
             }
           } catch { /* sem fotos — segue */ }
         }
-        const [tenant] = await tx`select diag_authorization_on, scan_required from tenants where id = ${req.user.tid}`
+        const [tenant] = await tx`select diag_authorization_on, scan_required, pay_before_delivery from tenants where id = ${req.user.tid}`
         // Serviços do carro, cada um com o seu estado e quem o trata.
         const podeCusto = can(req.user.perms, 'finance:read')
         const podePreco = can(req.user.perms, 'pricing:manage')
@@ -245,6 +281,8 @@ export async function osRoutes(app: FastifyInstance) {
           order by h.delivered_at desc limit 1`
         return { jo, problems, services, team, serviceTypes, checks: diag.checks, causes: diag.causes,
           diagAuthorizationOn: tenant?.diag_authorization_on ?? true, scanRequired: tenant?.scan_required ?? true,
+          payBeforeDelivery: tenant?.pay_before_delivery !== false,
+          directo: await carroDirecto(tx, req.user.tid, joId),      // vem só para serviços que não passam pelo diagnóstico
           visitaAnterior: visitaAnterior || null }
       })
     } catch (e: any) {
@@ -274,8 +312,11 @@ export async function osRoutes(app: FastifyInstance) {
       const anterior = jo.status
       await tx`update job_orders set status = 'quality_check', updated_at = now() where id = ${joId} and tenant_id = ${req.user.tid}`
       await logState(tx, req.user.tid, joId, anterior, 'quality_check', req.user.sub)
-      await audit(tx, req.user.tid, req.user.sub, 'os.start_qc', 'job_order', joId, { number: jo.number, de: anterior })
-      return reply.send({ ok: true, de: anterior })
+      // (v123) O carro volta a entrar no controlo de qualidade: se já tinha um QC aprovado (voltou ao trabalho
+      // depois disso), essa aprovação deixa de contar. Nada sai sem um QC feito depois do trabalho.
+      const reaberto = await reabrirQC(tx, req.user.tid, joId, req.user.sub, 'O carro voltou a entrar no controlo de qualidade.')
+      await audit(tx, req.user.tid, req.user.sub, 'os.start_qc', 'job_order', joId, { number: jo.number, de: anterior, ...(reaberto ? { qcReaberto: true } : {}) })
+      return reply.send({ ok: true, de: anterior, ...(reaberto ? { qcReopened: true } : {}) })
     })
   })
 
@@ -487,18 +528,12 @@ export async function osRoutes(app: FastifyInstance) {
   app.get('/os/:joId/total', { preHandler: [guard('payment:register')] }, async (req: any) => {
     const { joId } = req.params
     return withTenant(req.user.tid, async (tx) => {
-      const svcs = await tx`select coalesce(price,0) as price from job_services where job_order_id = ${joId} and tenant_id = ${req.user.tid} and status <> 'not_done'`
-      const items = await tx`select coalesce(i.price,0) as price from job_service_items i
-        join job_services s on s.id = i.job_service_id
-        where s.job_order_id = ${joId} and s.tenant_id = ${req.user.tid} and s.status <> 'not_done'`
-      let total = 0
-      for (const s of svcs) total += Number(s.price) || 0
-      for (const it of items) total += Number(it.price) || 0
-      total += await quoteLinesTotal(tx, req.user.tid, [joId])   // outras linhas do orçamento (consumíveis, diagnóstico…)
-      total = await comIva(tx, req.user.tid, total)               // o cliente paga com IVA
-      const [jo] = await tx`select payment_status, paid_amount, paid_method, paid_at from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
-      const [t] = await tx`select vat_rate from tenants where id = ${req.user.tid}`
-      return { total, vatRate: Number(t?.vat_rate || 0), paymentStatus: jo?.payment_status || 'unpaid', paidAmount: jo?.paid_amount ?? null, paidMethod: jo?.paid_method ?? null, paidAt: jo?.paid_at ?? null }
+      const p = await pagamentoDoCarro(tx, req.user.tid, joId)
+      if (!p) return { total: 0, vatRate: 0, chargeVat: false, workshopVatRate: 0, net: 0, paymentStatus: 'unpaid', paidAmount: null, paidMethod: null, paidAt: null, received: 0, missing: 0, settled: false,
+                       payBeforeDelivery: false, unpaidOk: false, unpaidBy: null, unpaidAt: null, unpaidNote: null, canLeave: true, status: null }
+      return { total: p.total, vatRate: p.vatRate, chargeVat: p.chargeVat, workshopVatRate: p.workshopVatRate, net: p.net, paymentStatus: p.paymentStatus, paidAmount: p.paidAmount, paidMethod: p.paidMethod, paidAt: p.paidAt,
+               received: p.recebido, missing: p.falta, settled: p.quitado, payBeforeDelivery: p.regra,
+               unpaidOk: p.unpaidOk, unpaidBy: p.unpaidBy, unpaidAt: p.unpaidAt, unpaidNote: p.unpaidNote, canLeave: p.podeSair, status: p.status }
     })
   })
 
@@ -520,17 +555,57 @@ export async function osRoutes(app: FastifyInstance) {
     if (d.paidOn && (isNaN(Date.parse(d.paidOn)) || d.paidOn > new Date(Date.now() + 86400000).toISOString().slice(0, 10)))
       return reply.code(400).send({ error: 'O dia do pagamento não pode ser no futuro.' })
     const dia = d.paidOn || null
+    const dono = can(req.user.perms, 'pricing:manage')
     return withTenant(req.user.tid, async (tx) => {
       const [jo] = await tx`select id from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
       if (!jo) return reply.code(404).send({ error: 'OS não encontrada' })
+      // Quem confirma na entrega (sem ser o dono) confirma o pagamento inteiro: é isso que deixa o carro sair.
+      // Um pagamento só de parte, ou um carro sem nada a pagar, é o dono que decide (autoriza a entrega).
+      // (v123) Se o trabalho leva IVA decide-se no orçamento. Ao confirmar o pagamento só o dono o pode
+      // ainda mudar (fica gravado no carro); quem confirma na entrega recebe o total que o orçamento diz.
+      let pg = await pagamentoDoCarro(tx, req.user.tid, joId)
+      if (dono && pg && d.vatIncluded !== undefined && pg.workshopVatRate > 0 && d.vatIncluded !== pg.chargeVat) {
+        await tx`update job_orders set charge_vat = ${d.vatIncluded} where id = ${joId} and tenant_id = ${req.user.tid}`
+        pg = await pagamentoDoCarro(tx, req.user.tid, joId)
+      }
+      const comIvaPag = !!pg?.chargeVat
+      if (pg && pg.regra && !dono) {
+        if (!(d.amount > 0)) return reply.code(409).send({ error: 'Escreve o valor que o cliente pagou. Se não há nada a pagar, é o dono que autoriza a entrega.', needsOwner: true })
+        const esperado = Math.round(Math.max(0, pg.total - pg.recebido) * 100) / 100
+        if (pg.total > 0 && d.amount < esperado - 1)
+          return reply.code(409).send({ error: `O cliente tem ${mt(esperado)} para pagar e só confirmaste ${mt(d.amount)}. Se pagou só uma parte, é o dono que autoriza a entrega.`, needsOwner: true, expected: esperado })
+      }
       await tx`insert into payments (tenant_id, job_order_id, amount, method, note, created_by)
         values (${req.user.tid}, ${joId}, ${d.amount}, ${d.method ?? null}, ${d.note?.trim() || null}, ${req.user.sub})`
       await tx`update job_orders set payment_status = 'paid', paid_amount = ${d.amount}, paid_method = ${d.method ?? null},
         paid_at = case when ${dia}::date is null or ${dia}::date >= current_date then now() else ${dia}::date + time '12:00' end,
         paid_by = ${req.user.sub} where id = ${joId} and tenant_id = ${req.user.tid}`
       await syncCarPaymentToLedger(tx, req.user.tid, joId, req.user.sub, d.amount, d.method ?? null,
-        { paidOn: dia, vatIncluded: d.vatIncluded, byOwner: can(req.user.perms, 'pricing:manage') })
-      await audit(tx, req.user.tid, req.user.sub, 'os.paid', 'job_order', joId, { amount: d.amount, method: d.method, paidOn: dia, vatIncluded: d.vatIncluded ?? null })
+        { paidOn: dia, vatIncluded: comIvaPag, byOwner: can(req.user.perms, 'pricing:manage') })
+      await audit(tx, req.user.tid, req.user.sub, 'os.paid', 'job_order', joId, { amount: d.amount, method: d.method, paidOn: dia, vatIncluded: comIvaPag })
+      return reply.send({ ok: true })
+    })
+  })
+
+  // ── Entregar sem pagamento: só com autorização do dono (v122) ──
+  // allow = true autoriza este carro a sair sem o pagamento confirmado (fica registado quem e quando);
+  // allow = false retira a autorização, enquanto o carro não saiu.
+  app.post('/os/:joId/unpaid-delivery', { preHandler: [guard('pricing:manage')] }, async (req: any, reply) => {
+    const b = z.object({ allow: z.boolean(), note: z.string().trim().max(300).nullable().optional() }).safeParse(req.body)
+    if (!b.success) return reply.code(400).send({ error: 'Diz se autorizas a entrega sem pagamento.' })
+    const { joId } = req.params, d = b.data
+    return withTenant(req.user.tid, async (tx) => {
+      const [jo] = await tx`select id, status, unpaid_delivery_ok from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
+      if (!jo) return reply.code(404).send({ error: 'OS não encontrada' })
+      if (['delivered', 'cancelled'].includes(jo.status)) return reply.code(409).send({ error: jo.status === 'delivered' ? 'Este carro já foi entregue.' : 'Este carro foi arquivado.' })
+      if (d.allow) {
+        await tx`update job_orders set unpaid_delivery_ok = true, unpaid_delivery_by = ${req.user.sub}, unpaid_delivery_at = now(), unpaid_delivery_note = ${d.note?.trim() || null}, updated_at = now()
+                 where id = ${joId} and tenant_id = ${req.user.tid}`
+      } else {
+        await tx`update job_orders set unpaid_delivery_ok = false, unpaid_delivery_by = null, unpaid_delivery_at = null, unpaid_delivery_note = null, updated_at = now()
+                 where id = ${joId} and tenant_id = ${req.user.tid}`
+      }
+      await audit(tx, req.user.tid, req.user.sub, d.allow ? 'os.unpaid_delivery_allowed' : 'os.unpaid_delivery_withdrawn', 'job_order', joId, { nota: d.allow ? (d.note?.trim() || null) : null })
       return reply.send({ ok: true })
     })
   })
@@ -859,8 +934,11 @@ export async function osRoutes(app: FastifyInstance) {
       const [jo] = await tx`select number, status, scan_status from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
       if (!jo) return reply.code(404).send({ error: 'OS não encontrada' })
       if (jo.status !== 'in_diagnosis') return reply.code(409).send({ error: 'OS não está em diagnóstico' })
+      // Sem queixas nem serviços não há diagnóstico nenhum para fechar. Com serviços e sem queixas há:
+      // o carro veio para um serviço pedido e a equipa não encontrou mais nada (v123).
       const [{ n }] = await tx`select count(*)::int as n from problems where job_order_id = ${joId}`
-      if (n === 0) return reply.code(400).send({ error: 'Adiciona pelo menos um problema antes de submeter' })
+      const [{ ns }] = await tx`select count(*)::int as ns from job_services where job_order_id = ${joId} and tenant_id = ${req.user.tid} and status <> 'not_done'`
+      if (n === 0 && ns === 0) return reply.code(400).send({ error: 'Regista primeiro o que o cliente pediu ou o que se viu no carro.' })
 
       const [tenant] = await tx`select diag_authorization_on, scan_required from tenants where id = ${req.user.tid}`
       // Novo workflow: sem diagnóstico electrónico (ou excepção justificada) não se fecha o diagnóstico.
@@ -870,13 +948,39 @@ export async function osRoutes(app: FastifyInstance) {
       const semCausa = await queixasSemCausa(tx, req.user.tid, joId)
       if (semCausa > 0)
         return reply.code(400).send({ error: semCausa === 1 ? 'Há 1 queixa ainda sem causa. Liga-a a uma causa ou regista "sem causa encontrada".' : `Há ${semCausa} queixas ainda sem causa. Liga cada uma a uma causa ou regista "sem causa encontrada".`, needsCauses: semCausa })
-      const authOn = tenant?.diag_authorization_on ?? true
+      // (v123) A autorização existe para a gestão rever o que a equipa diagnosticou. Quando é o próprio dono
+      // a fechar o diagnóstico não há ninguém acima dele para o autorizar: segue logo para o orçamento.
+      const dono = can(req.user.perms, 'pricing:manage')
+      const authOn = (tenant?.diag_authorization_on ?? true) && !dono
       const next = authOn ? 'diagnosis_review' : 'awaiting_quote'
       await tx`update job_orders set status = ${next}, diagnosis_notes = ${notes || null},
         diag_submitted_at = now(), diag_submitted_by = ${req.user.sub}, updated_at = now() where id = ${joId}`
+      if (dono && (tenant?.diag_authorization_on ?? true))
+        await tx`update job_orders set diag_authorized_at = now(), diag_authorized_by = ${req.user.sub} where id = ${joId} and tenant_id = ${req.user.tid}`
       await logState(tx, req.user.tid, joId, 'in_diagnosis', next, req.user.sub)
-      await audit(tx, req.user.tid, req.user.sub, 'os.diagnosis_submit', 'job_order', joId, { number: jo.number, authOn })
+      await audit(tx, req.user.tid, req.user.sub, 'os.diagnosis_submit', 'job_order', joId, { number: jo.number, authOn, peloDono: dono })
       return reply.send({ ok: true, status: next })
+    })
+  })
+
+  // ── Saltar o diagnóstico (só o dono) (v123) ──────────────────
+  // O dono decide que este carro não precisa de diagnóstico (ou que não vai esperar por ele): segue para o
+  // orçamento sem scan, sem causas e sem autorização. As queixas ficam como estão, à vista no separador do
+  // diagnóstico. Fica registado quem saltou e o que ficou por fechar.
+  app.post('/os/:joId/skip-diagnosis', { preHandler: [guard('pricing:manage')] }, async (req: any, reply) => {
+    const { joId } = req.params
+    return withTenant(req.user.tid, async (tx) => {
+      const [jo] = await tx`select number, status, scan_status, os_opened_at from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
+      if (!jo) return reply.code(404).send({ error: 'OS não encontrada' })
+      if (!['awaiting_diagnosis', 'in_diagnosis', 'diagnosis_review'].includes(jo.status)) return reply.code(409).send({ error: 'Este carro já passou do diagnóstico.' })
+      if (!jo.os_opened_at) await abrirOS(tx, req.user.tid, joId, req.user.sub, { estado: 'awaiting_quote' })
+      const semCausa = await queixasSemCausa(tx, req.user.tid, joId)
+      await tx`update job_orders set status = 'awaiting_quote', diag_authorized_at = now(), diag_authorized_by = ${req.user.sub},
+               diag_submitted_at = coalesce(diag_submitted_at, now()), diag_submitted_by = coalesce(diag_submitted_by, ${req.user.sub}), updated_at = now()
+               where id = ${joId} and tenant_id = ${req.user.tid}`
+      await logState(tx, req.user.tid, joId, jo.status, 'awaiting_quote', req.user.sub)
+      await audit(tx, req.user.tid, req.user.sub, 'os.diagnosis_skip', 'job_order', joId, { number: jo.number, de: jo.status, queixasSemCausa: semCausa, semScan: jo.scan_status === 'pending' })
+      return reply.send({ ok: true, status: 'awaiting_quote' })
     })
   })
 
@@ -888,8 +992,8 @@ export async function osRoutes(app: FastifyInstance) {
       const [jo] = await tx`select number, status, diag_submitted_by from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
       if (!jo) return reply.code(404).send({ error: 'OS não encontrada' })
       if (jo.status !== 'diagnosis_review') return reply.code(409).send({ error: 'Diagnóstico não aguarda autorização' })
-      // quem submeteu não pode autorizar o próprio diagnóstico
-      if (jo.diag_submitted_by === req.user.sub)
+      // quem submeteu não pode autorizar o próprio diagnóstico — excepto o dono, que não tem a quem pedir (v123)
+      if (jo.diag_submitted_by === req.user.sub && !can(req.user.perms, 'pricing:manage'))
         return reply.code(403).send({ error: 'Não podes autorizar o teu próprio diagnóstico' })
 
       if (b.approve === true) {

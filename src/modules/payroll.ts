@@ -18,7 +18,7 @@
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { withTenant, audit, can, supabase, BUCKET } from '../lib/core.js'
-import { contasDoMes, donoConfirma, erroDeData } from './ledger.js'
+import { contasDoMes, donoConfirma, erroDeData, chaveNome } from './ledger.js'
 import { n2, diasDoMes, lerRegras, calcularPessoa, horasDoMes, SEM_ENTRADAS, type Pessoa, type Entradas, type Contexto } from '../lib/folha.js'
 
 function guard(perm: string) {
@@ -57,7 +57,7 @@ async function pessoas(tx: any, tid: string): Promise<PessoaBD[]> {
 }
 // A comissão de cada departamento num mês, como as Contas do mês a dão.
 async function comissoesDoMes(tx: any, tid: string, mes: string) {
-  const contas = await contasDoMes(tx, tid, mes)
+  const contas = await contasDoMes(tx, tid, mes, { semFolha: true })      // só o resultado: sem a previsão da folha (que precisa desta conta)
   const m = new Map<string, { nome: string; percent: number; valor: number; base: number }>()
   for (const d of (contas.departamentos || []) as any[]) {
     if (d.id && d.comissao) m.set(d.id, { nome: d.name, percent: Number(d.comissao.percent), valor: Number(d.comissao.valor), base: Number(d.antes ?? d.lucro ?? 0) })
@@ -119,6 +119,31 @@ async function folhaRascunho(tx: any, tid: string, mes: string) {
 const totais = (people: { aPagar: number; aParte: number }[]) => {
   const aPagar = n2(people.reduce((a, p) => a + p.aPagar, 0)), aParte = n2(people.reduce((a, p) => a + p.aParte, 0))
   return { aPagar, aParte, total: n2(aPagar + aParte) }
+}
+
+// ── A folha que ainda não está nas contas (v123) ─────────────
+// O pessoal é um custo de todos os meses, e a projecção dos custos fixos tem de o ver antes de a folha ser
+// lançada. Num mês que ainda corre (ou que vem), se nenhum salário lá caiu ainda, entra a previsão da folha
+// que lá vai cair: a do mês anterior, enquanto não estiver fechada (é o costume: paga-se no princípio do
+// mês seguinte); senão a do próprio mês. É a folha em rascunho tal como está hoje — com os bónus de hoje.
+const mesAnterior = (m: string) => { const [y, mm] = m.split('-').map(Number); const i = y * 12 + mm - 2; return `${Math.floor(i / 12)}-${String(i % 12 + 1).padStart(2, '0')}` }
+export async function folhaPrevista(tx: any, tid: string, month: string): Promise<{ mes: string; total: number; pessoas: number } | null> {
+  if (!MES.test(month) || month < hojeIso().slice(0, 7)) return null       // um mês que já passou só tem o que lá foi lançado
+  const [ja] = await tx`
+    select 1 from ledger_entries where tenant_id = ${tid} and source = 'payroll' and ignored = false
+      and to_char(case when is_open then entry_date else coalesce(settled_on, entry_date) end, 'YYYY-MM') = ${month} limit 1`
+  if (ja) return null
+  const anterior = mesAnterior(month)
+  const fechadas = new Set((await tx`select month from payroll_runs where tenant_id = ${tid} and month in (${anterior}, ${month})`).map((r: any) => r.month as string))
+  // a primeira folha por fechar que tenha alguma coisa a pagar (uma oficina que começou agora a usar a folha
+  // não tem ninguém na do mês anterior)
+  for (const mes of [anterior, month]) {
+    if (fechadas.has(mes)) continue
+    const { people } = await folhaRascunho(tx, tid, mes)
+    const total = totais(people).total
+    if (total > 0) return { mes, total, pessoas: people.filter(p => p.aPagar > 0 || p.aParte > 0).length }
+  }
+  return null
 }
 
 export async function payrollRoutes(app: FastifyInstance) {
@@ -219,6 +244,12 @@ export async function payrollRoutes(app: FastifyInstance) {
           active = ${d.active ?? s.active}
         where id = ${s.id} and tenant_id = ${tid}`
       if (d.extras) await gravarExtras(tx, tid, s.id, d.extras)
+      // os dados de pagamento encontram-se pelo nome: se o nome mudou, seguem-no (se o nome novo ainda não tiver os seus)
+      if (d.name && chaveNome(d.name) !== chaveNome(s.name)) {
+        await tx`update payees set name_key = ${chaveNome(d.name)}, name = ${d.name}, updated_at = now()
+                 where tenant_id = ${tid} and name_key = ${chaveNome(s.name)}
+                   and not exists (select 1 from payees p2 where p2.tenant_id = ${tid} and p2.name_key = ${chaveNome(d.name)})`
+      }
       await audit(tx, tid, req.user.sub, 'payroll.staff_update', 'staff', s.id, { campos: Object.keys(d) })
       return reply.send({ ok: true })
     })

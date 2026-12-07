@@ -6,6 +6,9 @@ import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { withTenant, audit, can, supabase, BUCKET, sql } from '../lib/core.js'
 import { generateEntryPdf } from '../lib/pdf.js'
+import { pagamentoDoCarro } from './os.js'
+import { expirarMarcacoes } from '../lib/marcacoes.js'
+import { abrirOS, reabrirQC } from '../lib/fluxo.js'
 
 // Guard: exige permissão + módulo M1 activo
 function guard(perm: string) {
@@ -60,7 +63,7 @@ const ReceptionSchema = z.object({
   })).default([]),
   // Intenção do cliente: várias, livres, sem trancar sector.
   // O serviço "a sério" define-se depois no diagnóstico.
-  intentions: z.array(z.string().min(1)).min(1),   // ex: ['Barulho na frente','Quer Stage 2']
+  intentions: z.array(z.string().min(1)).default([]),   // ex: ['Barulho na frente'] — pode vir vazio se há serviço escolhido (v123)
   services: z.array(z.object({                     // serviços escolhidos (um ou vários)
     serviceTypeId: z.string().uuid(),
     typeName: z.string().min(1),
@@ -184,6 +187,9 @@ export async function receptionRoutes(app: FastifyInstance) {
     if (!body.success)
       return reply.code(400).send({ error: 'Dados incompletos', details: body.error.flatten() })
     const d = body.data
+    // tem de se saber ao que o carro vem: um serviço escolhido, ou o que o cliente relatou
+    if (!d.services.length && !d.intentions.length)
+      return reply.code(400).send({ error: 'Escolhe pelo menos um tipo de serviço, ou escreve o que o cliente relatou.' })
 
     return withTenant(req.user.tid, async (tx) => {
       // Idempotência offline: se offlineId já existe, devolve a JO existente
@@ -308,8 +314,11 @@ export async function receptionRoutes(app: FastifyInstance) {
       await audit(tx, req.user.tid, req.user.sub, 'reception.create', 'job_order', jo.id, {
         number: jo.number, source: d.source, km: d.kmEntry,
       })
+      // Um carro que vem só para serviços directos (um remap, por exemplo) não espera por diagnóstico:
+      // vai já para o orçamento (v123). Os outros ficam à espera de quem os diagnostica, como sempre.
+      const directo = await abrirOS(tx, req.user.tid, jo.id, req.user.sub, { soDirecto: true })
 
-      return reply.code(201).send({ id: jo.id, number: jo.number })
+      return reply.code(201).send({ id: jo.id, number: jo.number, status: directo || 'awaiting_diagnosis' })
     })
   })
 
@@ -356,7 +365,10 @@ export async function receptionRoutes(app: FastifyInstance) {
 
       // Actualiza rascunho existente ou cria novo
       if (d.draftId) {
-        const [existing] = await tx`select id, number, status from job_orders where id = ${d.draftId} and tenant_id = ${req.user.tid}`
+        const [existing] = await tx`
+          select id, number, status, booking_status,
+                 (booking_date is distinct from ${d.bookingDate || null}::timestamptz) as mudou_data
+          from job_orders where id = ${d.draftId} and tenant_id = ${req.user.tid}`
         if (existing && existing.status === 'draft') {
           await tx`
             update job_orders set
@@ -372,6 +384,10 @@ export async function receptionRoutes(app: FastifyInstance) {
               intentions = ${JSON.stringify(d.intentions)}, service_description = ${d.serviceDescription || null},
               booking_date = ${d.bookingDate || null}, updated_at = now()
             where id = ${d.draftId}`
+          // Uma marcação cancelada ou expirada volta a contar quando a ficha é guardada com outra data (v122).
+          if (d.bookingDate && existing.booking_status === 'cancelled' && existing.mudou_data)
+            await tx`update job_orders set booking_status = 'scheduled', cancel_reason = null, cancel_reason_note = null,
+                     cancelled_by = null, cancelled_at = null where id = ${existing.id} and tenant_id = ${req.user.tid}`
           await syncJobServices(tx, req.user.tid, existing.id, req.user.sub, d.services)
           return reply.send({ id: existing.id, number: existing.number, draft: true })
         }
@@ -455,6 +471,10 @@ export async function receptionRoutes(app: FastifyInstance) {
       if (jo.status === 'delivered') return { code: 409, error: 'Este carro já foi entregue.' }
       const [qc] = await tx`select status from qc_checks where job_order_id = ${joId} and tenant_id = ${req.user.tid}`
       if (!qc || qc.status !== 'approved') return { code: 409, error: 'Não pode entregar sem o controlo de qualidade aprovado.', needsQc: true }
+      // Barreira (v122): o cliente paga antes de levar o carro, a menos que o dono autorize a entrega sem pagamento.
+      const pg = await pagamentoDoCarro(tx, req.user.tid, joId)
+      if (pg && !pg.podeSair) return { code: 409, needsPayment: true,
+        error: 'Falta confirmar o pagamento do cliente. Sem pagamento, o carro só sai com autorização do dono.' }
       return null
     })
     if (bloqueio) return reply.code(bloqueio.code).send(bloqueio)
@@ -500,13 +520,21 @@ export async function receptionRoutes(app: FastifyInstance) {
   // ── MUDAR ESTADO MANUALMENTE — só o dono (temporário) ───────
   app.post('/receptions/:joId/status', { preHandler: [guard('jobdelete:any')] }, async (req: any, reply) => {
     const { joId } = req.params
-    const status = String((req.body as any).status || '')
+    let status = String((req.body as any).status || '')
     const force = (req.body as any).force === true   // atalho de testes do dono
     const allowed = ['awaiting_diagnosis','awaiting_quote','quote_sent','approved','in_progress','quality_check','ready','delivered']
     if (!allowed.includes(status)) return reply.code(400).send({ error: 'Estado inválido' })
     return withTenant(req.user.tid, async (tx) => {
-      const [jo] = await tx`select number, status from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
+      const [jo] = await tx`select number, status, os_opened_at from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
       if (!jo) return reply.code(404).send({ error: 'Entrada não encontrada' })
+      if (jo.status === 'draft') return reply.code(409).send({ error: 'Esta entrada ainda é um rascunho: acaba-a primeiro.' })
+      // (v123) Voltar ao diagnóstico de um carro cuja ordem já foi aberta é voltar a diagnosticar, não ficar
+      // «à espera»; e passar à frente um carro que ainda ninguém abriu abre-lhe a ordem (sem diagnóstico).
+      if (status === 'awaiting_diagnosis' && jo.os_opened_at) {
+        status = 'in_diagnosis'
+        await tx`update job_orders set diag_submitted_at = null, diag_submitted_by = null where id = ${joId} and tenant_id = ${req.user.tid}`
+      }
+      if (status !== 'awaiting_diagnosis' && !jo.os_opened_at) await abrirOS(tx, req.user.tid, joId, req.user.sub, { estado: status })
       // BARREIRA: não se entrega sem QC de saída aprovado.
       // Fecha o buraco que deixou um carro sair sem controlo de qualidade.
       // O dono pode FORÇAR (force:true) — atalho de testes enquanto o
@@ -554,8 +582,12 @@ export async function receptionRoutes(app: FastifyInstance) {
         }
       }
       await tx`update job_orders set status = ${status}::jo_status, updated_at = now() where id = ${joId} and tenant_id = ${req.user.tid}`
-      await audit(tx, req.user.tid, req.user.sub, 'reception.status_change', 'job_order', joId, { from: jo.status, to: status, forced: force && status === 'delivered', arrumados: (force && status === 'delivered') ? arrumados : undefined })
-      return reply.send({ ok: true, status, arrumados: (force && status === 'delivered') ? arrumados : undefined })
+      // (v123) Um carro que sai da entrega para trás (ou volta ao controlo de qualidade) perde a aprovação do QC
+      // que tinha: quando lá voltar, o QC aprova-se de novo.
+      const qcReaberto = !['ready', 'delivered'].includes(status)
+        ? await reabrirQC(tx, req.user.tid, joId, req.user.sub, `O dono passou o carro para «${status}».`) : false
+      await audit(tx, req.user.tid, req.user.sub, 'reception.status_change', 'job_order', joId, { from: jo.status, to: status, forced: force && status === 'delivered', arrumados: (force && status === 'delivered') ? arrumados : undefined, ...(qcReaberto ? { qcReaberto: true } : {}) })
+      return reply.send({ ok: true, status, arrumados: (force && status === 'delivered') ? arrumados : undefined, ...(qcReaberto ? { qcReopened: true } : {}) })
     })
   })
 
@@ -741,7 +773,7 @@ export async function receptionRoutes(app: FastifyInstance) {
         select jo.id, jo.number, jo.status, jo.priority, jo.source,
                jo.km_entry, jo.received_at, jo.signed_at, jo.deletion_status,
                jo.is_non_runner, jo.entry_pending_reason, jo.entry_completed_at, jo.entry_type,
-               jo.payment_status, jo.paid_amount,
+               jo.payment_status, jo.paid_amount, jo.unpaid_delivery_ok,
                (select qc.status from qc_checks qc where qc.job_order_id = jo.id limit 1) as qc_status,
                jo.scan_status,
                floor(extract(epoch from (now() - greatest(jo.updated_at,
@@ -811,6 +843,8 @@ export async function receptionRoutes(app: FastifyInstance) {
   // ── MARCAÇÕES: lista os rascunhos com data de marcação ──────
   app.get('/bookings', { preHandler: [guard('reception:read')] }, async (req: any) => {
     return withTenant(req.user.tid, async (tx) => {
+      await expirarMarcacoes(tx, req.user.tid)
+      const [cfg] = await tx`select booking_expiry_days from tenants where id = ${req.user.tid}`
       const rows = await tx`
         select jo.id, jo.number, jo.booking_date, jo.booking_status, jo.status,
                jo.cancel_reason, jo.intentions,
@@ -824,7 +858,7 @@ export async function receptionRoutes(app: FastifyInstance) {
           and jo.status = 'draft'
           and coalesce(jo.booking_status, '') <> 'cancelled'
         order by jo.booking_date asc`
-      return { data: rows }
+      return { data: rows, expiryDays: Number(cfg?.booking_expiry_days) || null }
     })
   })
 
@@ -1026,6 +1060,8 @@ export async function receptionRoutes(app: FastifyInstance) {
       await audit(tx, req.user.tid, req.user.sub, 'reception.complete_entry', 'job_order', joId, {
         km: body.data.kmEntry, motivo_original: jo.entry_pending_reason,
       })
+      // a entrada ficou completa: se o carro vem só para serviços directos, segue já para o orçamento
+      await abrirOS(tx, req.user.tid, joId, req.user.sub, { soDirecto: true })
       return reply.send({ ok: true })
     })
   })
@@ -1196,10 +1232,11 @@ export async function receptionRoutes(app: FastifyInstance) {
   // Lista de marcações "a tratar". O Yury vê as dele; o dono vê todas.
   app.get('/bookings/leads', { preHandler: [guard('reception:read')] }, async (req: any) => {
     return withTenant(req.user.tid, async (tx) => {
+      await expirarMarcacoes(tx, req.user.tid)
       const podeVerTudo = can(req.user.perms, 'jobdelete:any') || can(req.user.perms, 'reception:create')
       const rows = await tx`
         select qb.id, qb.customer_name, qb.customer_phone, qb.make, qb.model, qb.note, qb.plate,
-               qb.booking_date, qb.assigned_to, qb.created_at,
+               qb.booking_date, qb.assigned_to, qb.created_at, qb.updated_at,
                cu.full_name as created_by_name, au.full_name as assigned_to_name
         from quick_bookings qb
         left join users cu on cu.id = qb.created_by
@@ -1213,6 +1250,7 @@ export async function receptionRoutes(app: FastifyInstance) {
 
   app.get('/bookings/leads/count', { preHandler: [guard('reception:read')] }, async (req: any) => {
     return withTenant(req.user.tid, async (tx) => {
+      await expirarMarcacoes(tx, req.user.tid)
       const podeVerTudo = can(req.user.perms, 'jobdelete:any') || can(req.user.perms, 'reception:create')
       const [r] = await tx`
         select count(*)::int as n from quick_bookings
