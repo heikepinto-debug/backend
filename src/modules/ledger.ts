@@ -54,7 +54,7 @@
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { withTenant, audit, can, supabase, BUCKET } from '../lib/core.js'
-import { quoteLinesTotal, ivaDoCarro } from './quote.js'
+import { ivaDoCarro } from './quote.js'
 import { folhaPrevista } from './payroll.js'
 
 function guard(perm: string) {
@@ -792,48 +792,9 @@ export async function ledgerRoutes(app: FastifyInstance) {
     })
   })
 
-  // ── Gastos de um carro (para a OS): o que lancei para ele, o que
-  //    recebi e o valor a cobrar. É o único sítio dos gastos do carro.
-  app.get('/ledger/car/:joId', { preHandler: [guard('pricing:manage')] }, async (req: any, reply) => {
-    const { joId } = req.params
-    return withTenant(req.user.tid, async (tx) => {
-      const [jo] = await tx`select id from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
-      if (!jo) return reply.code(404).send({ error: 'Carro não encontrado' })
-      const entries = await tx`
-        select le.id, le.entry_date, le.cost, le.revenue, le.description, le.counterparty, le.payment_method, le.source,
-               le.category_id, c.name as category_name, c.flow, coalesce(c.counts_in_result, true) as counts_in_result,
-               le.extra_category_ids, ${nomesAMais(tx)} as extra_categories,
-               le.department_id, d.name as department, le.is_transversal, le.validated,
-               le.pending_review, (le.receipt_path is not null) as has_receipt, u.full_name as created_by_name,
-               le.job_order_id, le.plate, le.make, le.model, le.engine,
-               le.is_open, le.due_date, le.settled_on, le.vat_included, le.vat_rate
-        from ledger_entries le
-        left join ledger_categories c on c.id = le.category_id
-        left join departments d on d.id = le.department_id
-        left join users u on u.id = le.created_by
-        where le.tenant_id = ${req.user.tid} and le.job_order_id = ${joId} and le.ignored = false
-        order by le.entry_date, le.created_at`
-      const taxa = await taxaIva(tx, req.user.tid)
-      const ivaCarro = await ivaDoCarro(tx, req.user.tid, joId)      // (v123) o preço deste carro leva IVA?
-      const ivaDoGasto = (e: any) => e.vat_included ? ivaDentro(Number(e.cost || 0), Number(e.vat_rate ?? taxa)) : 0
-      // O gasto do carro conta mesmo que ainda esteja por pagar (é custo dele);
-      // o recebido só conta quando o dinheiro entrou. A margem compara-se sem IVA:
-      // o preço a cobrar é sem IVA e o IVA das compras recupera-se.
-      const contam = entries.filter((e: any) => e.counts_in_result)
-      const gastoBruto = contam.reduce((a: number, e: any) => a + Number(e.cost || 0), 0)
-      const ivaGastos = contam.reduce((a: number, e: any) => a + ivaDoGasto(e), 0)
-      const recebido = contam.filter((e: any) => !e.is_open).reduce((a: number, e: any) => a + Number(e.revenue || 0), 0)
-      const [{ base }] = await tx`
-        select coalesce((select sum(coalesce(s.price,0)) from job_services s where s.job_order_id = ${joId} and s.status <> 'not_done'),0)
-             + coalesce((select sum(coalesce(i.price,0)) from job_service_items i join job_services s on s.id = i.job_service_id
-                         where s.job_order_id = ${joId} and s.status <> 'not_done'),0) as base`
-      // + as outras linhas do orçamento (consumíveis, diagnóstico…), como no total do carro.
-      const preco = Number(base) + await quoteLinesTotal(tx, req.user.tid, [joId])
-      const n2 = (x: number) => Math.round(x * 100) / 100
-      return { entries: entries.map((e: any) => ({ ...e, vat: ivaDoGasto(e) })), gasto: n2(gastoBruto - ivaGastos), gastoBruto: n2(gastoBruto),
-               ivaGastos: n2(ivaGastos), recebido, preco: n2(preco), vatRate: ivaCarro.taxa, chargeVat: ivaCarro.cobra, workshopVatRate: taxa }
-    })
-  })
+  // (v124) Saiu daqui a conta de um carro (/ledger/car/:joId): só o separador «Contas» do carro a usava, e esse
+  // separador saiu. Os lançamentos continuam ligados ao carro (job_order_id), por isso a conta pode voltar a
+  // fazer-se nas Contas do mês se for precisa.
 
   // ── Divisão dos custos transversais por departamento (%) ────
   app.put('/ledger/overhead-shares', { preHandler: [guard('pricing:manage')] }, async (req: any, reply) => {

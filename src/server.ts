@@ -29,6 +29,7 @@ import { todayRoutes } from './modules/today.js'
 import { statementRoutes } from './modules/statements.js'
 import { payrollRoutes } from './modules/payroll.js'
 import { sql } from './lib/core.js'
+import { PACOTE } from './lib/pacote.js'
 
 const app = Fastify({ logger: { level: process.env.NODE_ENV === 'production' ? 'warn' : 'info' } })
 
@@ -105,7 +106,7 @@ await app.register(diagRoutes, { prefix: '/api/v1' })
 await app.register(quoteRoutes, { prefix: '/api/v1' })
 
 await probeTenantIsolation()
-app.get('/health', async () => ({ ok: true, product: 'OficinaHub', version: '1.0.0', tenantIsolation: tenantIsolation() }))
+app.get('/health', async () => ({ ok: true, product: 'OficinaHub', version: '1.0.0', pacote: PACOTE, tenantIsolation: tenantIsolation() }))
 
 const port = Number(process.env.PORT) || 3000
 await app.listen({ port, host: '0.0.0.0' })

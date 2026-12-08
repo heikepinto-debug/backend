@@ -98,37 +98,34 @@ export async function supplierRoutes(app: FastifyInstance) {
   })
 
   // ── Marcar/atualizar terceirização de um serviço ───────────
-  // O custo só é ACEITE de quem tem finance:read. Se quem edita
-  // não tem essa permissão, o custo enviado é ignorado (não se
-  // apaga o que lá está).
+  // Fica o que é trabalho: que fornecedor e em que ponto está. O que o fornecedor cobra não se escreve
+  // aqui (v124): lança-se no Lançar, como qualquer gasto. A coluna supplier_cost fica como está.
   app.post('/os/services/:sid/outsource', { preHandler: [guard('os:manage')] }, async (req: any, reply) => {
     const { sid } = req.params
     const b = z.object({
       outsourced: z.boolean(),
       supplierId: z.string().uuid().nullable().optional(),
-      cost: z.number().nullable().optional(),
       status: z.enum(OUT_STATES as [string, ...string[]]).optional(),
     }).safeParse(req.body)
     if (!b.success) return reply.code(400).send({ error: 'Dados inválidos' })
     const d = b.data
-    const podeCusto = can(req.user.perms, 'finance:read')
     return withTenant(req.user.tid, async (tx) => {
-      const [svc] = await tx`select id from job_services where id = ${sid} and tenant_id = ${req.user.tid}`
+      const [svc] = await tx`select id, outsource_status from job_services where id = ${sid} and tenant_id = ${req.user.tid}`
       if (!svc) return reply.code(404).send({ error: 'Serviço não encontrado' })
 
+      // Sem estado no pedido (só se trocou o fornecedor, por exemplo), o estado que lá estava mantém-se:
+      // antes voltava sempre a «Enviado» (v124).
+      const jaTinha = svc.outsource_status && svc.outsource_status !== 'none' ? svc.outsource_status : null
+      const estado = d.outsourced ? (d.status ?? jaTinha ?? 'sent') : 'none'
       await tx`update job_services set
         outsourced = ${d.outsourced},
-        outsource_status = ${d.status ?? (d.outsourced ? 'sent' : 'none')}
-        where id = ${sid}`
+        outsource_status = ${estado}
+        where id = ${sid} and tenant_id = ${req.user.tid}`
       if (d.supplierId !== undefined) {
         await tx`update job_services set supplier_id = ${d.supplierId ?? null} where id = ${sid} and tenant_id = ${req.user.tid}`
       }
-      // O custo só se toca se quem edita pode ver finanças.
-      if (podeCusto && d.cost !== undefined) {
-        await tx`update job_services set supplier_cost = ${d.cost} where id = ${sid} and tenant_id = ${req.user.tid}`
-      }
       await audit(tx, req.user.tid, req.user.sub, 'job_service.outsource', 'job_service', sid,
-        { outsourced: d.outsourced, status: d.status, custoAlterado: podeCusto && d.cost !== undefined })
+        { outsourced: d.outsourced, status: estado })
       return reply.send({ ok: true })
     })
   })

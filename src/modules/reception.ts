@@ -23,9 +23,13 @@ function guard(perm: string) {
   }
 }
 
+// A unidade pode vir em falta: o assistente carrega-a ao abrir e, se esse pedido falhar (rede fraca), segue sem ela.
+// Resolve-se no servidor (unidadeDaEntrada) em vez de recusar a entrada inteira (v125).
+const UNIDADE = z.string().uuid().or(z.literal('')).nullable().optional()
+
 const ReceptionSchema = z.object({
   offlineId: z.string().optional(),
-  businessUnitId: z.string().uuid(),
+  businessUnitId: UNIDADE,
   source: z.enum(['walkin','phone','whatsapp','website','app','manual']).default('walkin'),
   customer: z.object({
     id: z.string().uuid().optional(),          // cliente existente
@@ -65,9 +69,11 @@ const ReceptionSchema = z.object({
   // O serviço "a sério" define-se depois no diagnóstico.
   intentions: z.array(z.string().min(1)).default([]),   // ex: ['Barulho na frente'] — pode vir vazio se há serviço escolhido (v123)
   services: z.array(z.object({                     // serviços escolhidos (um ou vários)
-    serviceTypeId: z.string().uuid(),
+    // sem tipo quando é um serviço sugerido e aceite na entrada («acompanhamento»): a aplicação manda-o a nulo.
+    // Até ao v125 o servidor exigia aqui um tipo e recusava a entrada inteira com «Dados incompletos».
+    serviceTypeId: z.string().uuid().nullable().optional(),
     typeName: z.string().min(1),
-    notes: z.string().optional(),
+    notes: z.string().nullable().optional(),
   })).default([]),
   serviceDescription: z.string().optional(),        // notas gerais adicionais
   priority: z.enum(['normal','urgent']).default('normal'),
@@ -77,10 +83,52 @@ const ReceptionSchema = z.object({
   termsAcceptedAt: z.string(),
 })
 
+// ── Dizer o que o servidor não aceitou (v125) ─────────────────
+// «Dados incompletos», sozinho, não ajuda quem está à frente do cliente nem quem olha para a fila do
+// telemóvel: diz-se que campo é. O texto continua a começar por «Dados incompletos».
+const NOME_DO_CAMPO: Record<string, string> = {
+  businessUnitId: 'a unidade da oficina', customer: 'o cliente (nome e telemóvel)', vehicle: 'a viatura (matrícula, ano)',
+  kmEntry: 'os quilómetros (um número inteiro, sem pontos nem vírgulas)', entryPendingReason: 'o motivo de o km ficar por registar',
+  fuelLevel: 'o combustível', declaredValuables: 'os objectos declarados pelo cliente', checklist: 'os itens entregues',
+  systemsCheck: 'a verificação de sistemas', docsStatus: 'os documentos do carro', damageZones: 'os danos',
+  intentions: 'o que o cliente relatou', services: 'os serviços escolhidos', serviceDescription: 'as notas do serviço',
+  clientPresence: 'se o cliente espera ou deixa o carro', entryType: 'o tipo de entrada', wantsOldParts: 'as peças antigas',
+  batteryReference: 'a referência da bateria', bookingDate: 'a data da marcação', termsVersion: 'os termos', termsAcceptedAt: 'os termos',
+  source: 'a origem da entrada', priority: 'a prioridade', estimatedDelivery: 'a data prevista', isNonRunner: 'se o carro entrou sem funcionar',
+}
+// Dentro do cliente e da viatura diz-se qual é o campo: «o email do cliente» ajuda mais do que «o cliente».
+const NOME_DO_SUBCAMPO: Record<string, string> = {
+  'customer.fullName': 'o nome do cliente', 'customer.phone': 'o telemóvel do cliente', 'customer.email': 'o email do cliente',
+  'vehicle.plate': 'a matrícula', 'vehicle.year': 'o ano da viatura',
+}
+export function explicaRecusa(err: z.ZodError): { texto: string; campos: string[] } {
+  const campos: string[] = [], nomes: string[] = []
+  for (const i of err.issues) {
+    const k = String(i.path[0] ?? '')
+    if (!k) continue
+    if (!campos.includes(k)) campos.push(k)
+    const nome = NOME_DO_SUBCAMPO[`${k}.${String(i.path[1] ?? '')}`] || NOME_DO_CAMPO[k] || k
+    if (!nomes.includes(nome)) nomes.push(nome)
+  }
+  return { texto: nomes.length ? `Dados incompletos: ${nomes.join('; ')}.` : 'Dados incompletos: o pedido chegou mal formado.', campos }
+}
+
+// A unidade da oficina de uma entrada (v125). Tem de ser desta oficina. Se não veio (ou não é daqui), é a
+// primeira unidade activa por nome — a mesma que o assistente escolhe quando a consegue carregar.
+async function unidadeDaEntrada(tx: any, tid: string, pedida?: string | null): Promise<string | null> {
+  if (pedida) {
+    const [u] = await tx`select id from business_units where id = ${pedida} and tenant_id = ${tid}`
+    if (u) return u.id
+  }
+  const [primeira] = await tx`select id from business_units where tenant_id = ${tid} and active order by name limit 1`
+  return primeira?.id ?? null
+}
+const SEM_UNIDADE = { error: 'Dados incompletos: a unidade da oficina.', fields: ['businessUnitId'] }
+
 // Rascunho: só cliente + viatura são obrigatórios; o resto é livre.
 const DraftSchema = z.object({
   draftId: z.string().uuid().optional(),            // se existe, actualiza
-  businessUnitId: z.string().uuid(),
+  businessUnitId: UNIDADE,
   source: z.enum(['walkin','phone','whatsapp','website','app','manual']).default('walkin'),
   customer: z.object({
     id: z.string().uuid().optional(),
@@ -114,9 +162,9 @@ const DraftSchema = z.object({
   })).default([]),
   intentions: z.array(z.string()).default([]),
   services: z.array(z.object({
-    serviceTypeId: z.string().uuid(),
+    serviceTypeId: z.string().uuid().nullable().optional(),      // sem tipo: serviço sugerido e aceite na entrada (v125)
     typeName: z.string().min(1),
-    notes: z.string().optional(),
+    notes: z.string().nullable().optional(),
   })).default([]),
   serviceDescription: z.string().optional(),
   bookingDate: z.string().optional(),
@@ -184,8 +232,10 @@ export async function receptionRoutes(app: FastifyInstance) {
   // ── JOB ORDER: criação completa da recepção blindada ───────
   app.post('/receptions', { preHandler: [guard('reception:create')] }, async (req: any, reply) => {
     const body = ReceptionSchema.safeParse(req.body)
-    if (!body.success)
-      return reply.code(400).send({ error: 'Dados incompletos', details: body.error.flatten() })
+    if (!body.success) {
+      const r = explicaRecusa(body.error)
+      return reply.code(400).send({ error: r.texto, fields: r.campos, details: body.error.flatten() })
+    }
     const d = body.data
     // tem de se saber ao que o carro vem: um serviço escolhido, ou o que o cliente relatou
     if (!d.services.length && !d.intentions.length)
@@ -195,12 +245,20 @@ export async function receptionRoutes(app: FastifyInstance) {
       // Idempotência offline: se offlineId já existe, devolve a JO existente
       if (d.offlineId) {
         const [existing] = await tx`
-          select id, number from job_orders where offline_id = ${d.offlineId}`
+          select id, number from job_orders where offline_id = ${d.offlineId} and tenant_id = ${req.user.tid}`
         if (existing) return reply.send({ id: existing.id, number: existing.number, duplicate: true })
       }
 
       // Finalizar um rascunho existente? (mantém o mesmo registo e número)
       const draftId = (req.body as any).draftId as string | undefined
+      // O mesmo pedido outra vez (a resposta do primeiro perdeu-se pelo caminho): o rascunho já foi finalizado.
+      // Devolve-se esse carro em vez de se criar outro igual (v125).
+      if (draftId && /^[0-9a-f-]{36}$/i.test(draftId)) {
+        const [ja] = await tx`select id, number, status from job_orders where id = ${draftId} and tenant_id = ${req.user.tid}`
+        if (ja && ja.status !== 'draft' && ja.status !== 'cancelled') return reply.send({ id: ja.id, number: ja.number, duplicate: true })
+      }
+      const unidade = await unidadeDaEntrada(tx, req.user.tid, d.businessUnitId)
+      if (!unidade) return reply.code(400).send(SEM_UNIDADE)
 
       // Cliente: usar existente ou criar
       let customerId = d.customer.id
@@ -255,11 +313,13 @@ export async function receptionRoutes(app: FastifyInstance) {
         const [existing] = await tx`
           select id, number, status from job_orders where id = ${draftId} and tenant_id = ${req.user.tid}`
         if (existing && existing.status === 'draft') {
+          // km_entry a nulo quando os quilómetros ficam por registar: sem o «?? null» o servidor dava erro 500 (até ao v125)
           const [jo] = await tx`
             update job_orders set
-              business_unit_id = ${d.businessUnitId}, customer_id = ${customerId}, vehicle_id = ${vehicleId},
+              business_unit_id = ${unidade}, customer_id = ${customerId}, vehicle_id = ${vehicleId},
               status = 'awaiting_diagnosis', source = ${d.source},
-              km_entry = ${d.kmEntry}, fuel_level = ${d.fuelLevel},
+              km_entry = ${d.kmEntry ?? null}, fuel_level = ${d.fuelLevel},
+              offline_id = coalesce(offline_id, ${d.offlineId || null}),
               declared_valuables = ${d.declaredValuables},
               checklist = ${JSON.stringify(d.checklist)}, damage_zones = ${JSON.stringify(d.damageZones)},
               battery_reference = ${d.batteryReference || null}, systems_check = ${JSON.stringify(d.systemsCheck)},
@@ -297,7 +357,7 @@ export async function receptionRoutes(app: FastifyInstance) {
           booking_date, received_by, offline_id, terms_version, terms_accepted_at,
           is_non_runner, non_runner_accepted_at, entry_pending_reason, client_presence, entry_type
         ) values (
-          ${req.user.tid}, ${d.businessUnitId ?? null}, ${number}, ${customerId}, ${vehicleId},
+          ${req.user.tid}, ${unidade}, ${number}, ${customerId}, ${vehicleId},
           'awaiting_diagnosis', ${d.source ?? 'walkin'}, ${d.kmEntry ?? null}, ${d.fuelLevel ?? null},
           ${d.reportedIssues || null}, ${d.declaredValuables ?? ''},
           ${JSON.stringify(d.checklist ?? {})}, ${JSON.stringify(d.damageZones ?? [])},
@@ -325,10 +385,16 @@ export async function receptionRoutes(app: FastifyInstance) {
   // ── GUARDAR RASCUNHO (cliente+viatura mínimo; resto livre) ──
   app.post('/receptions/draft', { preHandler: [guard('reception:create')] }, async (req: any, reply) => {
     const body = DraftSchema.safeParse(req.body)
-    if (!body.success)
-      return reply.code(400).send({ error: 'Cliente e viatura são o mínimo para guardar', details: body.error.flatten() })
+    if (!body.success) {
+      // «Cliente e viatura são o mínimo» só quando é isso que falta; senão diz-se o campo (v125)
+      const r = explicaRecusa(body.error)
+      const minimo = r.campos.some(c => c === 'customer' || c === 'vehicle')
+      return reply.code(400).send({ error: minimo ? 'Cliente e viatura são o mínimo para guardar' : r.texto, fields: r.campos, details: body.error.flatten() })
+    }
     const d = body.data
     return withTenant(req.user.tid, async (tx) => {
+      const unidade = await unidadeDaEntrada(tx, req.user.tid, d.businessUnitId)
+      if (!unidade) return reply.code(400).send(SEM_UNIDADE)
       // Cliente
       let customerId = d.customer.id
       if (!customerId) {
@@ -372,7 +438,7 @@ export async function receptionRoutes(app: FastifyInstance) {
         if (existing && existing.status === 'draft') {
           await tx`
             update job_orders set
-              business_unit_id = ${d.businessUnitId}, customer_id = ${customerId}, vehicle_id = ${vehicleId},
+              business_unit_id = ${unidade}, customer_id = ${customerId}, vehicle_id = ${vehicleId},
               source = ${d.source}, km_entry = ${d.kmEntry ?? null}, fuel_level = ${d.fuelLevel ?? 4},
               declared_valuables = ${d.declaredValuables || ''},
               checklist = ${JSON.stringify(d.checklist)}, damage_zones = ${JSON.stringify(d.damageZones)},
@@ -401,7 +467,7 @@ export async function receptionRoutes(app: FastifyInstance) {
           is_non_runner, entry_pending_reason, client_presence,
           intentions, service_description, booking_date, draft_created_by, draft_created_at
         ) values (
-          ${req.user.tid}, ${d.businessUnitId}, ${number}, ${customerId}, ${vehicleId}, 'draft', ${d.source},
+          ${req.user.tid}, ${unidade}, ${number}, ${customerId}, ${vehicleId}, 'draft', ${d.source},
           ${d.kmEntry ?? null}, ${d.fuelLevel ?? 4}, ${d.declaredValuables || ''},
           ${JSON.stringify(d.checklist)}, ${JSON.stringify(d.damageZones)},
           ${d.batteryReference || null}, ${JSON.stringify(d.systemsCheck)}, ${d.wantsOldParts ?? null}, ${d.docsStatus ?? null},
@@ -1180,6 +1246,8 @@ export async function receptionRoutes(app: FastifyInstance) {
           offlineId: item.offlineId,
           status: res.statusCode < 300 ? 'ok' : 'error',
           joId: data.id, number: data.number, error: data.error,
+          // (v125) para a fila saber se foi o servidor a recusar os dados (não adianta insistir) e que campos
+          httpStatus: res.statusCode, fields: data.fields,
         })
       } catch (e: any) {
         results.push({ offlineId: item.offlineId, status: 'error', error: e.message })
