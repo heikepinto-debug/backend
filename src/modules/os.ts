@@ -10,6 +10,7 @@ import { loadDiag, queixasSemCausa } from './diag.js'
 import { quoteLinesTotal, ivaDoCarro } from './quote.js'
 import { expirarMarcacoes } from '../lib/marcacoes.js'
 import { abrirOS, carroDirecto, reabrirQC } from '../lib/fluxo.js'
+import { devolverPecas } from '../lib/stock.js'
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { withTenant, audit, can, supabase, BUCKET } from '../lib/core.js'
@@ -267,12 +268,15 @@ export async function osRoutes(app: FastifyInstance) {
             .map((w: any) => ({ userId: w.user_id, name: w.full_name, isHelper: w.is_helper }))
         }
         // Peças/itens de cada serviço (para a lista de peças a comprar).
+        // (v127) cada peça diz se veio do stock (e de que artigo) e quem a juntou; o preço continua a ser só do dono
         const allItems = await tx`
-          select id, job_service_id, kind, label, qty, unit,
-                 ${podePreco ? tx`price` : tx`null::numeric`} as price
-          from job_service_items
-          where job_service_id in (select id from job_services where job_order_id = ${joId})
-          order by created_at`
+          select i.id, i.job_service_id, i.kind, i.label, i.qty, i.unit, i.stock_item_id, si.sku, i.created_at, ui.full_name as by_name,
+                 ${podePreco ? tx`i.price` : tx`null::numeric`} as price, ${podePreco ? tx`i.unit_price` : tx`null::numeric`} as unit_price
+          from job_service_items i
+          left join stock_items si on si.id = i.stock_item_id
+          left join users ui on ui.id = i.created_by
+          where i.tenant_id = ${req.user.tid} and i.job_service_id in (select id from job_services where job_order_id = ${joId})
+          order by i.created_at`
         for (const s of services) {
           (s as any).items = allItems.filter((it: any) => it.job_service_id === s.id)
         }
@@ -560,8 +564,10 @@ export async function osRoutes(app: FastifyInstance) {
       if (!svc) return reply.code(404).send({ error: 'Serviço não encontrado' })
       // se veio de um achado, reabre o achado
       if (svc.from_problem_id) await tx`update problems set status = 'open', resolved_service_id = null where id = ${svc.from_problem_id} and tenant_id = ${req.user.tid}`
+      // (v127) as peças que este serviço tinha tirado do stock voltam para lá
+      const devolvidas = await devolverPecas(tx, req.user.tid, { serviceId: req.params.sid }, req.user.sub, 'Serviço apagado')
       await tx`delete from job_services where id = ${req.params.sid} and tenant_id = ${req.user.tid}`
-      await audit(tx, req.user.tid, req.user.sub, 'os.service_delete', 'job_service', req.params.sid, {})
+      await audit(tx, req.user.tid, req.user.sub, 'os.service_delete', 'job_service', req.params.sid, devolvidas ? { pecasDevolvidasAoStock: devolvidas } : {})
       return reply.send({ ok: true })
     })
   })

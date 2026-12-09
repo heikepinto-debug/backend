@@ -11,6 +11,7 @@
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { withTenant, audit, can } from '../lib/core.js'
+import { devolverPecas } from '../lib/stock.js'
 
 function guard(perm: string) {
   return async (req: any, reply: any) => {
@@ -66,6 +67,7 @@ export async function bulkRoutes(app: FastifyInstance) {
             await tx`update job_orders set diag_submitted_at = null, diag_submitted_by = null where id = ${jo.id} and tenant_id = ${tid}`
           await tx`update job_orders set status = 'delivered', updated_at = now() where id = ${jo.id} and tenant_id = ${tid}`
         } else {
+          await devolverPecas(tx, tid, { joId: jo.id }, by, 'Carro arquivado', true)      // (v127) as peças do stock voltam para lá
           await tx`update job_orders set status = 'cancelled', updated_at = now() where id = ${jo.id} and tenant_id = ${tid}`
         }
         await tx`insert into jo_state_log (tenant_id, job_order_id, from_status, to_status, changed_by)

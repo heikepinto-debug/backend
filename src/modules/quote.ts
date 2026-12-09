@@ -49,7 +49,7 @@ export async function buildQuote(tx: any, tid: string, joId: string) {
     select s.id, s.type_name, s.price, s.labor_hours, s.labor_rate, s.status, s.cause_id, s.outsourced
     from job_services s where s.job_order_id = ${joId} and s.tenant_id = ${tid} and s.status <> 'not_done' order by s.created_at`
   const items = services.length ? await tx`
-    select i.id, i.job_service_id, i.kind, i.label, i.qty, i.unit, i.price
+    select i.id, i.job_service_id, i.kind, i.label, i.qty, i.unit, i.price, i.unit_price, i.stock_item_id
     from job_service_items i where i.tenant_id = ${tid} and i.job_service_id = any(${services.map((s: any) => s.id)}) order by i.created_at` : []
   const lines = await tx`select id, label, amount, skipped from job_quote_lines where job_order_id = ${joId} and tenant_id = ${tid} order by created_at`
   const reminders: string[] = t?.quote_reminders || []
@@ -139,16 +139,22 @@ export async function quoteRoutes(app: FastifyInstance) {
   })
 
   // ── Preço de uma peça ───────────────────────────────────────
+  // (v127) O preço escreve-se POR UNIDADE (unitPrice) e a linha vale quantidade × preço unitário.
+  // { price } continua a aceitar-se: é o preço da linha inteira, como antes (fica com preço unitário se a conta der certa).
   app.post('/os/items/:iid/price', { preHandler: [guard('pricing:manage')] }, async (req: any, reply) => {
-    const b = z.object({ price: z.number().min(0).nullable() }).safeParse(req.body)
-    if (!b.success) return reply.code(400).send({ error: 'Valor inválido.' })
+    const b = z.object({ price: z.number().min(0).nullable().optional(), unitPrice: z.number().min(0).nullable().optional() }).safeParse(req.body)
+    if (!b.success || (b.data.price === undefined && b.data.unitPrice === undefined)) return reply.code(400).send({ error: 'Valor inválido.' })
     return withTenant(req.user.tid, async (tx) => {
-      const [i] = await tx`select i.id, jo.status from job_service_items i join job_services s on s.id = i.job_service_id join job_orders jo on jo.id = s.job_order_id
+      const [i] = await tx`select i.id, i.qty, jo.status from job_service_items i join job_services s on s.id = i.job_service_id join job_orders jo on jo.id = s.job_order_id
                            where i.id = ${req.params.iid} and i.tenant_id = ${req.user.tid}`
       if (!i) return reply.code(404).send({ error: 'Peça não encontrada' })
       if (i.status === 'quote_sent') return reply.code(409).send({ error: ENVIADO })
-      await tx`update job_service_items set price = ${b.data.price} where id = ${i.id} and tenant_id = ${req.user.tid}`
-      return reply.send({ ok: true })
+      const q = Number(i.qty) > 0 ? Number(i.qty) : 1
+      let un: number | null, linha: number | null
+      if (b.data.unitPrice !== undefined) { un = b.data.unitPrice; linha = un == null ? null : n2(q * un) }
+      else { linha = b.data.price ?? null; un = linha == null ? null : n2(linha / q); if (un != null && n2(un * q) !== n2(linha)) un = null }
+      await tx`update job_service_items set price = ${linha}, unit_price = ${un} where id = ${i.id} and tenant_id = ${req.user.tid}`
+      return reply.send({ ok: true, price: linha, unitPrice: un })
     })
   })
 
@@ -358,7 +364,8 @@ function quotePdf(d: any): Promise<Buffer> {
         const sub = (Number(s.price) || 0) + its.reduce((a: number, i: any) => a + (Number(i.price) || 0), 0)
         linha(s.type_name, mt(sub), { bold: true })
         linha(s.labor_hours != null ? `Mão-de-obra (${Number(s.labor_hours).toLocaleString('pt-PT')} h)` : 'Mão-de-obra', mt(s.price), { sub: true })
-        for (const i of its) linha(`${i.label}${i.qty ? ` — ${Number(i.qty).toLocaleString('pt-PT')}${i.unit ? ' ' + i.unit : ''}` : ''}`, mt(i.price), { sub: true })
+        // (v127) com preço unitário e mais de uma unidade, a linha diz a conta: «2 un × 1.500,00 MT»
+        for (const i of its) linha(`${i.label}${i.qty ? ` — ${Number(i.qty).toLocaleString('pt-PT')}${i.unit ? ' ' + i.unit : ''}` : ''}${i.unit_price != null && Number(i.qty) > 0 && Number(i.qty) !== 1 ? ` × ${mt(i.unit_price)}` : ''}`, mt(i.price), { sub: true })
         y += 4
       }
       const outras = (d.lines || []).filter((l: any) => !l.skipped && l.amount != null)

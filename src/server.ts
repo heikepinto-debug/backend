@@ -28,6 +28,7 @@ import { ledgerRoutes } from './modules/ledger.js'
 import { todayRoutes } from './modules/today.js'
 import { statementRoutes } from './modules/statements.js'
 import { payrollRoutes } from './modules/payroll.js'
+import { stockRoutes } from './modules/stock.js'
 import { sql } from './lib/core.js'
 import { PACOTE } from './lib/pacote.js'
 
@@ -99,6 +100,7 @@ await app.register(ledgerRoutes, { prefix: '/api/v1' })
 await app.register(todayRoutes, { prefix: '/api/v1' })
 await app.register(statementRoutes, { prefix: '/api/v1' })
 await app.register(payrollRoutes, { prefix: '/api/v1' })
+await app.register(stockRoutes, { prefix: '/api/v1' })
 await app.register(settingsRoutes, { prefix: '/api/v1' })
 await app.register(bulkRoutes, { prefix: '/api/v1' })
 await app.register(scanRoutes, { prefix: '/api/v1' })

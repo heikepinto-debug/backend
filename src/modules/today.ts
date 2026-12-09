@@ -10,6 +10,7 @@ import { FastifyInstance } from 'fastify'
 import { withTenant, can } from '../lib/core.js'
 import { pagamentoDoCarro } from './os.js'
 import { expirarMarcacoes } from '../lib/marcacoes.js'
+import { stockPorVer } from '../lib/stock.js'
 
 export async function todayRoutes(app: FastifyInstance) {
   app.get('/today', async (req: any, reply) => {
@@ -84,6 +85,13 @@ export async function todayRoutes(app: FastifyInstance) {
       if (dono) {
         const [p] = await tx`select count(*)::int as n from ledger_entries where tenant_id = ${tid} and pending_review = true`
         if (p?.n) needs.push({ key: 'ledger', count: p.n, cars: [] })
+      }
+
+      // (v127) Stock — só o dono: artigos com a quantidade abaixo de zero (é preciso contar) e peças do stock, em carros
+      // que ainda cá estão, sem preço, de um serviço dado como não feito ou juntas depois de o pagamento estar confirmado.
+      if (dono) {
+        const sv = await stockPorVer(tx, tid)
+        if (sv.negativos + sv.pecas > 0) needs.push({ key: 'stock', count: sv.negativos + sv.pecas, cars: [], negatives: sv.negativos, parts: sv.pecas })
       }
 
       // Recepção: marcações de hoje (ou em atraso) e entradas por acabar.

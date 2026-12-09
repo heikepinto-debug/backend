@@ -10,6 +10,7 @@ import { pagamentoDoCarro } from './os.js'
 import { normPlaca, ligarSoltosAoCarro } from '../lib/placa.js'
 import { expirarMarcacoes } from '../lib/marcacoes.js'
 import { abrirOS, reabrirQC } from '../lib/fluxo.js'
+import { devolverPecas } from '../lib/stock.js'
 
 // Guard: exige permissão + módulo M1 activo
 function guard(perm: string) {
@@ -180,6 +181,7 @@ const normPlate = normPlaca      // (v126) uma só regra para todas as matrícul
 // (type_name) para o histórico não mudar se o tipo for renomeado depois.
 // Recria a lista — usado ao criar e ao actualizar rascunho.
 async function syncJobServices(tx: any, tenantId: string, joId: string, userId: string, services: any[]) {
+  await devolverPecas(tx, tenantId, { joId }, userId, 'Serviços da entrada refeitos')      // (v127) peças do stock não se perdem com os serviços
   await tx`delete from job_services where job_order_id = ${joId}`
   for (const s of (services || [])) {
     await tx`
@@ -904,11 +906,15 @@ export async function receptionRoutes(app: FastifyInstance) {
           if (jo.entry_pdf_path) paths.push(jo.entry_pdf_path)
           if (paths.length) { try { await supabase.storage.from(BUCKET).remove(paths) } catch {} }
           await tx`delete from reception_photos where job_order_id = ${joId}`
+          // (v127) as peças que este carro tinha tirado do stock voltam para lá antes de o carro desaparecer
+          const devolvidas = await devolverPecas(tx, req.user.tid, { joId }, req.user.sub, `Carro ${jo.number} apagado`)
           await tx`delete from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
-          await audit(tx, req.user.tid, req.user.sub, 'reception.hard_delete', 'job_order', joId, { number: jo.number })
+          await audit(tx, req.user.tid, req.user.sub, 'reception.hard_delete', 'job_order', joId, { number: jo.number, ...(devolvidas ? { pecasDevolvidasAoStock: devolvidas } : {}) })
         } else {
+          // (v127) um carro arquivado não fica com peças do stock: voltam para lá e ficam no carro só como texto
+          const devolvidas = await devolverPecas(tx, req.user.tid, { joId }, req.user.sub, 'Carro arquivado', true)
           await tx`update job_orders set status = 'cancelled', updated_at = now() where id = ${joId} and tenant_id = ${req.user.tid}`
-          await audit(tx, req.user.tid, req.user.sub, 'reception.cancel', 'job_order', joId, { number: jo.number })
+          await audit(tx, req.user.tid, req.user.sub, 'reception.cancel', 'job_order', joId, { number: jo.number, ...(devolvidas ? { pecasDevolvidasAoStock: devolvidas } : {}) })
         }
         return reply.send({ ok: true, deleted: hard })
       })
@@ -1015,6 +1021,7 @@ export async function receptionRoutes(app: FastifyInstance) {
       if (!jo) return reply.code(404).send({ error: 'Entrada não encontrada' })
       if (jo.deletion_status !== 'pending') return reply.code(409).send({ error: 'Sem pedido pendente' })
       if (approve) {
+        await devolverPecas(tx, req.user.tid, { joId }, req.user.sub, 'Carro arquivado', true)      // (v127)
         await tx`update job_orders set status = 'cancelled', deletion_status = 'approved',
           deletion_decided_by = ${req.user.sub}, deletion_decided_at = now(),
           deletion_decision_note = ${note || null}, updated_at = now() where id = ${joId}`
