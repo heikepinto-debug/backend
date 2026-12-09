@@ -66,14 +66,17 @@ export async function todayRoutes(app: FastifyInstance) {
 
       // Prontos e por cobrar.
       if (can(perms, 'payment:register')) {
-        const lista = cars.filter((r: any) => fase(r) === 'ready' && r.payment_status !== 'paid')
+        const candidatos = cars.filter((r: any) => fase(r) === 'ready' && r.payment_status !== 'paid')
         // o total de cada carro como o orçamento o dá: com IVA só nos que levam IVA (v123)
+        // (v126) Um carro cujos recebimentos lançados já cobrem o total não está «por cobrar»: sai desta lista.
         let total: number | null = null
-        if (lista.length) {
-          total = 0
-          for (const r of lista) total += (await pagamentoDoCarro(tx, tid, r.id))?.total || 0
-          total = Math.round(total * 100) / 100
+        const lista: any[] = []
+        for (const r of candidatos) {
+          const p = await pagamentoDoCarro(tx, tid, r.id)
+          if (p?.quitado) continue
+          lista.push(r); total = (total || 0) + (p?.total || 0)
         }
+        if (total != null) total = Math.round(total * 100) / 100
         add('collect', lista, { total })
       }
 

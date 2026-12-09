@@ -56,6 +56,15 @@ import { z } from 'zod'
 import { withTenant, audit, can, supabase, BUCKET } from '../lib/core.js'
 import { ivaDoCarro } from './quote.js'
 import { folhaPrevista } from './payroll.js'
+import { carroDaMatricula, type CarroLigado } from '../lib/placa.js'
+
+// (v126) Os meses de antes da app, de um ano: o total que o dono juntou para cada mês (ver as rotas /ledger/prior-months).
+type MesDeAntes = { month: string; revenue: number; costs: number; staff: number }
+const MESES_PT = ['Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho', 'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro']
+async function mesesDeAntes(tx: any, tid: string, ano: number): Promise<MesDeAntes[]> {
+  const rows = await tx`select month, revenue, costs, staff from ledger_prior_months where tenant_id = ${tid} and left(month, 4) = ${String(ano)} order by month`
+  return rows.map((r: any) => ({ month: r.month, revenue: Number(r.revenue), costs: Number(r.costs), staff: Number(r.staff) }))
+}
 
 function guard(perm: string) {
   return async (req: any, reply: any) => {
@@ -100,6 +109,8 @@ const entrySchema = z.object({
   fixedCostId: z.string().uuid().nullable().optional(),                       // é o custo fixo X deste mês (só o dono)
   extraCategoryIds: z.array(z.string().uuid()).max(8).nullable().optional(),  // categorias a mais (só nos recebimentos)
   statementLineId: z.string().uuid().nullable().optional(),                   // nasce de uma linha do extracto (só o dono; só ao lançar)
+  // (v126) «Os dois»: o valor divide-se por dois ou mais departamentos — nasce um lançamento por parte (só ao lançar)
+  split: z.array(z.object({ departmentId: z.string().uuid(), amount: z.number().positive() })).max(8).nullable().optional(),
 })
 
 // Taxa de IVA da oficina (0 = não cobra IVA).
@@ -229,7 +240,7 @@ const nomesAMais = (tx: any) => tx`coalesce((select array_agg(c2.name order by a
 // lançamentos 'os' do carro e, se há valor, recria-os repartidos pelos
 // departamentos dos serviços (proporcional ao preço). Assim o painel
 // tem uma só fonte de verdade e nada se conta duas vezes.
-const METHOD_FROM_OS: Record<string, string> = { mpesa: 'mpesa', emola: 'emola', transfer: 'bank', cash: 'cash', pos: 'card' }
+export const METHOD_FROM_OS: Record<string, string> = { mpesa: 'mpesa', emola: 'emola', transfer: 'bank', cash: 'cash', pos: 'card' }
 // opts.paidOn: o dia em que o cliente pagou (por defeito, hoje) — é o que decide o mês das contas.
 // opts.vatIncluded: o valor pago inclui IVA (por defeito sim, se a oficina cobra IVA: o orçamento é + IVA).
 export async function syncCarPaymentToLedger(tx: any, tid: string, joId: string, by: string, amount: number | null, method: string | null,
@@ -583,11 +594,19 @@ export async function contasDoMes(tx: any, tid: string, month: string, opts: { s
     where jo.tenant_id = ${tid} and jo.status = 'delivered' and jo.delivered_at >= ${from}::date and jo.delivered_at < ${to}::date`
   const entregues = [{ net: entreguesUm.reduce((a: number, x: any) => a + Number(x.net || 0), 0), n: entreguesUm.length,
                        bruto: entreguesUm.reduce((a: number, x: any) => a + Number(x.net || 0) * ivaDe(x.charge_vat), 0) }]
+  // (v126) Um carro com valor no orçamento factura pelo orçamento, no mês em que sai (acima). Um lançamento de um
+  // carro SEM valor no orçamento factura por si, como os que não têm carro: senão, ligar o lançamento ao carro
+  // (o que a matrícula agora faz sozinha) tirava-o da facturação.
   const [outras] = await tx`
     select coalesce(sum(le.revenue), 0) as v,
            coalesce(sum(le.revenue - case when le.vat_included and coalesce(le.vat_rate, 0) > 0 then round(le.revenue * le.vat_rate / (100 + le.vat_rate), 2) else 0 end), 0) as liq
     from ledger_entries le left join ledger_categories c on c.id = le.category_id
-    where le.tenant_id = ${tid} and le.ignored = false and le.pending_review = false and le.source <> 'os' and le.job_order_id is null
+    where le.tenant_id = ${tid} and le.ignored = false and le.pending_review = false and le.source <> 'os'
+      and (le.job_order_id is null or (
+            coalesce((select sum(coalesce(s.price,0)) from job_services s where s.job_order_id = le.job_order_id and s.tenant_id = ${tid} and s.status <> 'not_done'),0)
+          + coalesce((select sum(coalesce(i.price,0)) from job_service_items i join job_services s on s.id = i.job_service_id
+                      where s.job_order_id = le.job_order_id and s.tenant_id = ${tid} and s.status <> 'not_done'),0)
+          + coalesce((select sum(l.amount) from job_quote_lines l where l.job_order_id = le.job_order_id and l.tenant_id = ${tid} and l.skipped = false),0)) = 0)
       and le.revenue > 0 and coalesce(c.counts_in_result, true)
       and le.entry_date >= ${from}::date and le.entry_date < ${to}::date`
   const facturadoCarros = n2(Number(entregues[0]?.bruto || 0))
@@ -616,10 +635,14 @@ export async function contasDoMes(tx: any, tid: string, month: string, opts: { s
     left join customers c on c.id = jo.customer_id
     where jo.tenant_id = ${tid} and jo.status in ('ready','delivered') and coalesce(jo.payment_status, 'unpaid') <> 'paid'
     order by jo.delivered_at nulls last, jo.received_at`
+  // (v126) O que já está lançado como «por receber» para um carro é essa mesma dívida: fica na lista dos lançamentos
+  // (é lá que se salda) e o carro só aparece aqui pelo que ainda NÃO está lançado. Antes aparecia nos dois sítios.
+  const lancadoPorCarro = new Map<string, number>()
+  for (const r of todos) if (r.is_open && r.revenue > 0 && r.job_order_id) lancadoPorCarro.set(r.job_order_id, (lancadoPorCarro.get(r.job_order_id) || 0) + r.revenue)
   const comFalta = carros.map((x: any) => {
-    const total = n2(Number(x.net) * ivaDe(x.charge_vat)), recebido = Number(x.recebido) || 0
+    const total = n2(Number(x.net) * ivaDe(x.charge_vat)), recebido = Number(x.recebido) || 0, lancado = n2(lancadoPorCarro.get(x.id) || 0)
     return { id: x.id, number: x.number, status: x.status, deliveredAt: x.delivered_at, plate: x.plate, brand: x.brand, model: x.model,
-             customer: x.customer, total, recebido, falta: n2(total - recebido), unpaidOk: !!x.unpaid_delivery_ok }
+             customer: x.customer, total, recebido, lancado, falta: n2(total - recebido - lancado), unpaidOk: !!x.unpaid_delivery_ok }
   }).filter((x: any) => x.falta > 0.009)
   // Um carro fechado em massa (sem registo de entrega) foi arrumação, não uma entrega:
   // não se assume que é dívida. Fica à parte, para o dono decidir caso a caso.
@@ -792,6 +815,18 @@ export async function ledgerRoutes(app: FastifyInstance) {
     })
   })
 
+  // (v126) Que carro do sistema tem esta matrícula? É a mesma pergunta que o servidor faz ao guardar um lançamento
+  // escrito só com a matrícula — serve para o Lançar dizer, antes de guardar, a que carro o lançamento vai ficar ligado.
+  app.get('/ledger/car-by-plate', { preHandler: [guardLedger()] }, async (req: any) => {
+    const q = req.query as any
+    return withTenant(req.user.tid, async (tx) => {
+      const car = await carroDaMatricula(tx, req.user.tid, String(q.plate || ''), typeof q.date === 'string' ? q.date : null)
+      if (!car) return { car: null }
+      const [c] = await tx`select c.full_name as customer from job_orders jo left join customers c on c.id = jo.customer_id where jo.id = ${car.id} and jo.tenant_id = ${req.user.tid}`
+      return { car: { ...car, customer: c?.customer ?? null } }
+    })
+  })
+
   // (v124) Saiu daqui a conta de um carro (/ledger/car/:joId): só o separador «Contas» do carro a usava, e esse
   // separador saiu. Os lançamentos continuam ligados ao carro (job_order_id), por isso a conta pode voltar a
   // fazer-se nas Contas do mês se for precisa.
@@ -846,6 +881,24 @@ export async function ledgerRoutes(app: FastifyInstance) {
     return withTenant(req.user.tid, async (tx) => {
       const [cat] = await tx`select id, flow, name, team_visible from ledger_categories where id = ${d.categoryId} and tenant_id = ${req.user.tid}`
       if (!cat) return reply.code(400).send({ error: 'Categoria inválida.' })
+      // (v126) Dividido por departamentos («Os dois»): as partes têm de ser de departamentos diferentes, desta
+      // oficina e ligados, e somar o valor inteiro. Nasce um lançamento por parte — como já acontece ao confirmar o
+      // pagamento de um carro com serviços de dois departamentos — e as contas não precisam de saber de mais nada.
+      const partes = d.split && d.split.length ? d.split : null
+      if (partes) {
+        if (partes.length < 2) return reply.code(400).send({ error: 'Para dividir, pelo menos dois departamentos têm de ficar com uma parte.' })
+        if (cat.flow === 'neutral') return reply.code(400).send({ error: 'Um movimento interno não se divide por departamentos.' })
+        if (d.isTransversal) return reply.code(400).send({ error: 'Ou é de toda a oficina, ou divide-se por departamentos: as duas coisas não.' })
+        if (d.fixedCostId) return reply.code(400).send({ error: 'Um custo fixo é de um departamento só (ou de toda a oficina).' })
+        if (new Set(partes.map(x => x.departmentId)).size !== partes.length) return reply.code(400).send({ error: 'Cada departamento só pode ter uma parte.' })
+        const total = (d.cost ?? 0) + (d.revenue ?? 0), soma = partes.reduce((a, x) => a + x.amount, 0)
+        if (Math.abs(soma - total) > 0.011)
+          return reply.code(400).send({ error: `As partes somam ${soma.toLocaleString('pt-PT', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} MT e o valor é ${total.toLocaleString('pt-PT', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} MT: têm de dar o mesmo.` })
+        const deps = await tx`select id, active from departments where tenant_id = ${req.user.tid} and id = any(${uuidsLit(partes.map(x => x.departmentId))}::uuid[])`
+        if (deps.length !== partes.length) return reply.code(400).send({ error: 'Um dos departamentos não existe nesta oficina.' })
+        if (deps.some((x: any) => !x.active)) return reply.code(400).send({ error: 'Um dos departamentos está desligado. Liga-o em Definições, ou escolhe outro.' })
+        d.departmentId = partes[0].departmentId; d.isTransversal = false
+      }
       const erro = validar(cat, d)
       if (erro) return reply.code(400).send({ error: erro })
       const dono = eDono(req)
@@ -898,22 +951,41 @@ export async function ledgerRoutes(app: FastifyInstance) {
         if (naoCabe) return reply.code(400).send({ error: naoCabe })
       }
       const jaConf = dono && !aberto && await donoConfirma(tx, req.user.tid)
-      const [e] = await tx`
-        insert into ledger_entries (tenant_id, entry_date, department_id, is_transversal, category_id, category,
-          payment_method, description, counterparty, job_order_id, plate, make, model, engine,
-          cost, revenue, source, created_by, pending_review, is_open, due_date, vat_included, vat_rate, spread_months, fixed_cost_id,
-          extra_category_ids, validated, validated_at, validated_by, statement_line_id, reconciled)
-        values (${req.user.tid}, ${d.entryDate || linha?.date || new Date().toISOString().slice(0, 10)},
-          ${neutral || transv ? null : d.departmentId}, ${transv}, ${cat.id}, ${cat.name},
-          ${d.paymentMethod ?? linha?.method ?? null}, ${d.description?.trim() || null}, ${d.counterparty?.trim() || null},
-          ${d.jobOrderId ?? null}, ${d.plate?.trim() || null}, ${d.make?.trim() || null}, ${d.model?.trim() || null}, ${d.engine?.trim() || null},
-          ${d.cost ?? 0}, ${d.revenue ?? 0}, 'app', ${req.user.sub}, ${!dono}, ${!neutral && !!d.isOpen}, ${!neutral && d.isOpen ? (d.dueDate ?? null) : null},
-          ${comIvaInc}, ${comIvaInc ? taxa : null}, ${repartir}, ${fixoId}, ${uuidsLit(aMais.ids)}::uuid[],
-          ${jaConf}, case when ${jaConf} then now() else null end, ${jaConf ? req.user.sub : null},
-          ${linha?.id ?? null}, ${!!linha})
-        returning id`
-      await audit(tx, req.user.tid, req.user.sub, 'ledger.create', 'ledger_entry', e.id, { categoria: cat.name, cost: d.cost, revenue: d.revenue, ...(linha ? { linhaExtracto: linha.id } : {}) })
-      return reply.send({ ok: true, id: e.id, pendingReview: !dono, confirmed: jaConf })
+      const dia = d.entryDate || linha?.date || new Date().toISOString().slice(0, 10)
+      // (v126) Escreveu-se a matrícula sem escolher o carro: se há um carro com essa matrícula no sistema (seja como
+      // for que esteja escrita), o lançamento é dele. A matrícula guarda-se em maiúsculas.
+      let placa = d.plate?.trim().toUpperCase() || null
+      let ligado: CarroLigado | null = null
+      if (!neutral && !d.jobOrderId && placa) {
+        ligado = await carroDaMatricula(tx, req.user.tid, placa, dia)
+        // ligado: a matrícula fica escrita como está na ficha do carro — um carro, uma maneira de a escrever
+        if (ligado) { d.jobOrderId = ligado.id; placa = ligado.plate || placa; d.make = d.make || ligado.brand; d.model = d.model || ligado.model }
+      }
+      // um lançamento por parte (ou um só, que é o costume)
+      const linhas = partes ? partes.map(x => ({ dep: x.departmentId as string | null, valor: x.amount })) : [{ dep: (neutral || transv ? null : d.departmentId) as string | null, valor: (d.cost ?? 0) + (d.revenue ?? 0) }]
+      const eCusto = (d.cost ?? 0) > 0
+      const ids: string[] = []
+      for (const l of linhas) {
+        const [e] = await tx`
+          insert into ledger_entries (tenant_id, entry_date, department_id, is_transversal, category_id, category,
+            payment_method, description, counterparty, job_order_id, plate, make, model, engine,
+            cost, revenue, source, created_by, pending_review, is_open, due_date, vat_included, vat_rate, spread_months, fixed_cost_id,
+            extra_category_ids, validated, validated_at, validated_by, statement_line_id, reconciled)
+          values (${req.user.tid}, ${dia},
+            ${l.dep}, ${transv}, ${cat.id}, ${cat.name},
+            ${d.paymentMethod ?? linha?.method ?? null}, ${d.description?.trim() || null}, ${d.counterparty?.trim() || null},
+            ${d.jobOrderId ?? null}, ${placa}, ${d.make?.trim() || null}, ${d.model?.trim() || null}, ${d.engine?.trim() || null},
+            ${eCusto ? l.valor : 0}, ${eCusto ? 0 : l.valor}, 'app', ${req.user.sub}, ${!dono}, ${!neutral && !!d.isOpen}, ${!neutral && d.isOpen ? (d.dueDate ?? null) : null},
+            ${comIvaInc}, ${comIvaInc ? taxa : null}, ${repartir}, ${fixoId}, ${uuidsLit(aMais.ids)}::uuid[],
+            ${jaConf}, case when ${jaConf} then now() else null end, ${jaConf ? req.user.sub : null},
+            ${linha?.id ?? null}, ${!!linha})
+          returning id`
+        ids.push(e.id)
+        await audit(tx, req.user.tid, req.user.sub, 'ledger.create', 'ledger_entry', e.id, { categoria: cat.name, cost: eCusto ? l.valor : 0, revenue: eCusto ? 0 : l.valor,
+          ...(linha ? { linhaExtracto: linha.id } : {}), ...(partes ? { dividido: linhas.length } : {}), ...(ligado ? { ligadoPelaMatricula: ligado.number } : {}) })
+      }
+      return reply.send({ ok: true, id: ids[0], ids, pendingReview: !dono, confirmed: jaConf,
+        ...(ligado ? { linkedTo: { id: ligado.id, number: ligado.number, status: ligado.status, plate: ligado.plate, brand: ligado.brand, model: ligado.model } } : {}) })
     })
   })
 
@@ -931,7 +1003,7 @@ export async function ledgerRoutes(app: FastifyInstance) {
                le.category_id, c.name as category_name, c.group_name, c.flow, c.nature, c.counts_in_result,
                le.extra_category_ids, ${nomesAMais(tx)} as extra_categories,
                le.payment_method, le.description, le.counterparty,
-               le.job_order_id, le.plate, le.make, le.model, le.engine,
+               le.job_order_id, le.plate, le.plate_norm, le.make, le.model, le.engine,
                le.cost, le.revenue, le.source, le.reconciled, le.validated, le.ignored, le.created_at,
                le.is_open, le.due_date, le.settled_on, le.vat_included, le.vat_rate, le.spread_months, le.fixed_cost_id,
                le.statement_line_id,
@@ -969,6 +1041,8 @@ export async function ledgerRoutes(app: FastifyInstance) {
         delete d.reconciled; delete d.validated; delete d.ignored; delete d.spreadMonths; delete d.fixedCostId
       }
       delete d.statementLineId        // liga-se e desliga-se no ecrã dos Extractos
+      delete d.split                  // dividir por departamentos é só ao lançar: depois, cada parte corrige-se por si
+      if (typeof d.plate === 'string') d.plate = d.plate.trim().toUpperCase() || null     // (v126) matrículas em maiúsculas
       const v = (key: string, col: string) => d[key] !== undefined ? d[key] : ex[col]
       const catId = v('categoryId', 'category_id')
       const [cat] = catId ? await tx`select id, flow, name, team_visible from ledger_categories where id = ${catId} and tenant_id = ${req.user.tid}` : [null]
@@ -1022,6 +1096,14 @@ export async function ledgerRoutes(app: FastifyInstance) {
       }
       const neutral = cat?.flow === 'neutral'
       const transv = !neutral && !!merged.isTransversal
+      // (v126) Ficou com matrícula e sem carro escolhido: se há um carro com essa matrícula no sistema, é dele.
+      // (Os lançamentos automáticos — pagamento de um carro, salários — não passam por aqui.)
+      let ligado: CarroLigado | null = null
+      if (!neutral && ex.source === 'app' && !v('jobOrderId', 'job_order_id') && v('plate', 'plate')) {
+        const diaLanc = v('entryDate', 'entry_date')
+        ligado = await carroDaMatricula(tx, req.user.tid, v('plate', 'plate'), diaLanc instanceof Date ? diaLanc.toISOString().slice(0, 10) : String(diaLanc || ''))
+        if (ligado) { d.jobOrderId = ligado.id; if (ligado.plate) d.plate = ligado.plate; if (!v('make', 'make')) d.make = ligado.brand; if (!v('model', 'model')) d.model = ligado.model }
+      }
       // Ao MUDAR de departamento: tem de ser desta oficina e estar ligado (o que já estava num desligado pode lá ficar).
       if (!neutral && !transv && merged.departmentId && merged.departmentId !== ex.department_id) {
         const [dep] = await tx`select active from departments where id = ${merged.departmentId} and tenant_id = ${req.user.tid}`
@@ -1060,8 +1142,8 @@ export async function ledgerRoutes(app: FastifyInstance) {
         extra_category_ids = ${uuidsLit(extras)}::uuid[],
         updated_at = now()
         where id = ${req.params.id} and tenant_id = ${req.user.tid}`
-      await audit(tx, req.user.tid, req.user.sub, 'ledger.update', 'ledger_entry', req.params.id, {})
-      return reply.send({ ok: true })
+      await audit(tx, req.user.tid, req.user.sub, 'ledger.update', 'ledger_entry', req.params.id, ligado ? { ligadoPelaMatricula: ligado.number } : {})
+      return reply.send({ ok: true, ...(ligado ? { linkedTo: { id: ligado.id, number: ligado.number, status: ligado.status, plate: ligado.plate, brand: ligado.brand, model: ligado.model } } : {}) })
     })
   })
 
@@ -1334,15 +1416,23 @@ export async function ledgerRoutes(app: FastifyInstance) {
     return withTenant(tid, async (tx) => {
       const months: any[] = []
       let acum = 0, agora: any = null
+      // (v126) Os meses de antes da app: o total que o dono juntou soma-se ao que a app tiver nesse mês.
+      const antes = new Map<string, MesDeAntes>((await mesesDeAntes(tx, tid, y)).map(r => [r.month, r]))
       for (let m = 1; m <= 12; m++) {
         const mes = `${y}-${String(m).padStart(2, '0')}`
         if (mes > esteMes) { months.push({ month: mes, futuro: true }); continue }
         const c = await contasDoMes(tx, tid, mes, { semFolha: true }); const R = c.results
         if (mes === esteMes) agora = c
-        acum = n2(acum + R.lucroLiquido)
-        months.push({ month: mes, futuro: false, aCorrer: mes === esteMes, temDados: R.entrou !== 0 || R.saiu !== 0 || R.receita !== 0 || R.despesasOficina !== 0 || R.custosCarros !== 0,
-          entrou: R.entrou, receita: R.receita, custosCarros: R.custosCarros, despesas: n2(R.despesasOficina - R.pessoal), antesSalarios: R.antesSalarios, pessoal: R.pessoal,
-          lucroLiquido: R.lucroLiquido, acumulado: acum })
+        const h = antes.get(mes) || null
+        const hr = h ? h.revenue : 0, hc = h ? h.costs : 0, hs = h ? h.staff : 0
+        const daApp = R.entrou !== 0 || R.saiu !== 0 || R.receita !== 0 || R.despesasOficina !== 0 || R.custosCarros !== 0
+        const lucro = n2(R.lucroLiquido + hr - hc - hs)
+        acum = n2(acum + lucro)
+        months.push({ month: mes, futuro: false, aCorrer: mes === esteMes, temDados: daApp || !!h, daApp,
+          antes: h ? { receita: hr, custos: hc, pessoal: hs, lucro: n2(hr - hc - hs) } : null,
+          entrou: n2(R.entrou + hr), receita: n2(R.receita + hr), custosCarros: R.custosCarros, despesas: n2(R.despesasOficina - R.pessoal), custosAntes: hc,
+          antesSalarios: n2(R.antesSalarios + hr - hc), pessoal: n2(R.pessoal + hs),
+          lucroLiquido: lucro, acumulado: acum })
       }
       if (!agora) agora = await contasDoMes(tx, tid, esteMes, { semFolha: true })
       const com = months.filter(m => !m.futuro)
@@ -1351,11 +1441,47 @@ export async function ledgerRoutes(app: FastifyInstance) {
         select coalesce(sum(a.amount - coalesce((select sum(mv.amount) from staff_advance_moves mv where mv.advance_id = a.id and mv.tenant_id = ${tid}), 0)), 0) as deve
         from staff_advances a where a.tenant_id = ${tid}`
       const [{ primeiro }] = await tx`select to_char(min(coalesce(settled_on, entry_date)), 'YYYY') as primeiro from ledger_entries where tenant_id = ${tid} and ignored = false and is_open = false`
+      const [{ primeiroAntes }] = await tx`select min(left(month, 4)) as "primeiroAntes" from ledger_prior_months where tenant_id = ${tid}`
+      const anos = [primeiro, primeiroAntes].filter(Boolean).map(Number)
       const receita = soma('receita'), lucro = soma('lucroLiquido')
-      return { year: y, firstYear: primeiro ? Number(primeiro) : y, thisYear: Number(hoje.slice(0, 4)), months,
-        totals: { entrou: soma('entrou'), receita, custosCarros: soma('custosCarros'), despesas: soma('despesas'), antesSalarios: soma('antesSalarios'), pessoal: soma('pessoal'),
-                  lucroLiquido: lucro, margem: receita > 0 ? Math.round(lucro / receita * 1000) / 10 : null, mesesComDados: com.filter(m => m.temDados).length },
+      return { year: y, firstYear: anos.length ? Math.min(...anos) : y, thisYear: Number(hoje.slice(0, 4)), months,
+        totals: { entrou: soma('entrou'), receita, custosCarros: soma('custosCarros'), despesas: soma('despesas'), custosAntes: soma('custosAntes'),
+                  antesSalarios: soma('antesSalarios'), pessoal: soma('pessoal'),
+                  lucroLiquido: lucro, margem: receita > 0 ? Math.round(lucro / receita * 1000) / 10 : null, mesesComDados: com.filter(m => m.temDados).length,
+                  mesesAntes: com.filter(m => m.antes).length },
         pendentes: { aReceber: agora.aReceber.total, aPagar: agora.aPagar.total, pessoalDeve: n2(Number(deve)) } }
+    })
+  })
+
+  // ── MESES DE ANTES DA APP (v126, só o dono) ─────────────────
+  // Pedido do dono (9 Dez 2026), que tinha o ano num Excel: «só importar os saldos de cada mês para mim já funciona,
+  // não precisas importar os lançamentos». Por mês: o que se recebeu, os custos sem salários e os salários.
+  // Não são lançamentos (não entram nas Contas do mês, nos extractos nem nos carros): só a Saúde da empresa os soma.
+  // Gravar um ano troca os meses desse ano pelos que vierem; um mês a zeros deixa de existir.
+  app.get('/ledger/prior-months', { preHandler: [guard('pricing:manage')] }, async (req: any) => {
+    const y = /^\d{4}$/.test((req.query as any)?.year || '') ? Number((req.query as any).year) : Number(new Date().toISOString().slice(0, 4))
+    return withTenant(req.user.tid, async (tx) => ({ year: y, months: await mesesDeAntes(tx, req.user.tid, y) }))
+  })
+  app.put('/ledger/prior-months', { preHandler: [guard('pricing:manage')] }, async (req: any, reply) => {
+    const valor = z.number().min(0).max(99_999_999_999).nullable().optional()
+    const b = z.object({ year: z.number().int().min(2000).max(2100),
+      months: z.array(z.object({ month: z.number().int().min(1).max(12), revenue: valor, costs: valor, staff: valor })).max(12) }).safeParse(req.body)
+    if (!b.success) return reply.code(400).send({ error: 'Em cada mês vai o que se recebeu, os custos e os salários, em números sem sinal de menos.' })
+    const { year, months } = b.data, tid = req.user.tid
+    if (new Set(months.map(m => m.month)).size !== months.length) return reply.code(400).send({ error: 'Cada mês só pode vir uma vez.' })
+    const r2 = (x: number | null | undefined) => Math.round((x || 0) * 100) / 100
+    const linhas = months.map(m => ({ n: m.month, mes: `${year}-${String(m.month).padStart(2, '0')}`, revenue: r2(m.revenue), costs: r2(m.costs), staff: r2(m.staff) }))
+      .filter(l => l.revenue > 0 || l.costs > 0 || l.staff > 0)
+    const esteMes = new Date().toISOString().slice(0, 7)
+    const cedo = linhas.find(l => l.mes > esteMes)
+    if (cedo) return reply.code(400).send({ error: `${MESES_PT[cedo.n - 1]} de ${year} ainda não chegou: só se juntam meses que já começaram.` })
+    return withTenant(tid, async (tx) => {
+      await tx`delete from ledger_prior_months where tenant_id = ${tid} and left(month, 4) = ${String(year)}`
+      for (const l of linhas)
+        await tx`insert into ledger_prior_months (tenant_id, month, revenue, costs, staff, updated_by) values (${tid}, ${l.mes}, ${l.revenue}, ${l.costs}, ${l.staff}, ${req.user.sub})`
+      // No registo fica só que se mexeu e em quantos meses: os valores são contas da empresa, não vão para lá.
+      await audit(tx, tid, req.user.sub, 'ledger.prior_months', 'tenant', tid, { ano: year, meses: linhas.length })
+      return { ok: true, year, months: await mesesDeAntes(tx, tid, year) }
     })
   })
 

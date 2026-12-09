@@ -7,6 +7,7 @@ import { z } from 'zod'
 import { withTenant, audit, can, supabase, BUCKET, sql } from '../lib/core.js'
 import { generateEntryPdf } from '../lib/pdf.js'
 import { pagamentoDoCarro } from './os.js'
+import { normPlaca, ligarSoltosAoCarro } from '../lib/placa.js'
 import { expirarMarcacoes } from '../lib/marcacoes.js'
 import { abrirOS, reabrirQC } from '../lib/fluxo.js'
 
@@ -173,7 +174,7 @@ const DraftSchema = z.object({
 // Normaliza a matrícula para comparação: só letras e números, maiúsculas.
 // ABC-123-MP, ABC 123 MP e abc123mp são o mesmo carro. Espelha a coluna
 // gerada plate_norm (migration 0023) — se uma mudar, muda a outra.
-const normPlate = (p: string) => (p || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
+const normPlate = normPlaca      // (v126) uma só regra para todas as matrículas: lib/placa.ts
 
 // Sincroniza os serviços de uma entrada. Copia o nome do tipo no momento
 // (type_name) para o histórico não mudar se o tipo for renomeado depois.
@@ -339,7 +340,12 @@ export async function receptionRoutes(app: FastifyInstance) {
           await audit(tx, req.user.tid, req.user.sub, 'reception.finalize_draft', 'job_order', jo.id, {
             number: jo.number, started_by: jo.draft_created_by, finalized_by: req.user.sub,
           })
-          return reply.code(201).send({ id: jo.id, number: jo.number })
+          // (v126) O que já foi lançado com a matrícula deste carro (um sinal, por exemplo) passa a ser dele.
+          await ligarSoltosAoCarro(tx, req.user.tid, jo.id)
+          // (v126) Um carro só com serviços directos vai direito ao orçamento também quando a entrada nasce de um
+          // rascunho ou de uma marcação. Desde o v123 isto só acontecia nas entradas feitas de raiz.
+          const directoA = await abrirOS(tx, req.user.tid, jo.id, req.user.sub, { soDirecto: true })
+          return reply.code(201).send({ id: jo.id, number: jo.number, status: directoA || 'awaiting_diagnosis' })
         }
       }
 
@@ -376,6 +382,8 @@ export async function receptionRoutes(app: FastifyInstance) {
       })
       // Um carro que vem só para serviços directos (um remap, por exemplo) não espera por diagnóstico:
       // vai já para o orçamento (v123). Os outros ficam à espera de quem os diagnostica, como sempre.
+      // (v126) O que já foi lançado com a matrícula deste carro (um sinal, por exemplo) passa a ser dele.
+      await ligarSoltosAoCarro(tx, req.user.tid, jo.id)
       const directo = await abrirOS(tx, req.user.tid, jo.id, req.user.sub, { soDirecto: true })
 
       return reply.code(201).send({ id: jo.id, number: jo.number, status: directo || 'awaiting_diagnosis' })

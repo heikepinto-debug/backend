@@ -5,7 +5,7 @@
 //   · submeter diagnóstico → autorização (Edgar) → autoriza/recusa
 //   · tudo configurável (etapa de autorização liga/desliga por oficina)
 // ============================================================
-import { syncCarPaymentToLedger } from './ledger.js'
+import { syncCarPaymentToLedger, donoConfirma, METHOD_FROM_OS } from './ledger.js'
 import { loadDiag, queixasSemCausa } from './diag.js'
 import { quoteLinesTotal, ivaDoCarro } from './quote.js'
 import { expirarMarcacoes } from '../lib/marcacoes.js'
@@ -27,11 +27,15 @@ async function logState(tx: any, tid: string, joId: string, from: string | null,
 }
 
 // ── O pagamento de um carro, visto de quem entrega (v122) ────
-// total     o que o cliente paga pelo orçamento — com IVA, se este carro levar IVA (v123: ivaDoCarro)
-// recebido  o que já entrou por recebimentos lançados para este carro (um sinal, por exemplo)
-// falta     o que ainda há a pagar
-// quitado   o pagamento foi confirmado na entrega, ou os recebimentos já cobrem o total
-// podeSair  a oficina não exige pagamento antes da entrega, ou está quitado, ou o dono autorizou
+// total       o que o cliente paga pelo orçamento — com IVA, se este carro levar IVA (v123: ivaDoCarro).
+//             (v126) Sem valor no orçamento, é o que foi LANÇADO para o carro em Lançamentos (origem 'ledger'):
+//             quem lançou o valor não tem de o escrever outra vez no carro.
+// recebido    o que já entrou por recebimentos lançados para este carro (um sinal, por exemplo)
+// porReceber  (v126) o que está lançado para este carro como «por receber»: a mesma dívida, já escrita
+// falta       o que ainda há a pagar
+// quitado     o pagamento foi confirmado na entrega, ou os recebimentos já cobrem o total
+// podeSair    a oficina não exige pagamento antes da entrega, ou está quitado, ou o dono autorizou.
+//             Um «por receber» lançado NÃO deixa o carro sair por si: é dívida, não dinheiro.
 export async function pagamentoDoCarro(tx: any, tid: string, joId: string) {
   const [jo] = await tx`
     select jo.status, jo.payment_status, jo.paid_amount, jo.paid_method, jo.paid_at, jo.unpaid_delivery_ok, jo.unpaid_delivery_at, jo.unpaid_delivery_note,
@@ -49,17 +53,26 @@ export async function pagamentoDoCarro(tx: any, tid: string, joId: string) {
   net += await quoteLinesTotal(tx, tid, [joId])                  // outras linhas do orçamento (consumíveis, diagnóstico…)
   net = Math.round(net * 100) / 100
   const iva = await ivaDoCarro(tx, tid, joId)
-  const total = Math.round(net * (1 + iva.taxa / 100) * 100) / 100    // com IVA, se este orçamento levar
+  const doOrcamento = Math.round(net * (1 + iva.taxa / 100) * 100) / 100    // com IVA, se este orçamento levar
   const [t] = await tx`select pay_before_delivery from tenants where id = ${tid}`
   const [r] = await tx`
-    select coalesce(sum(le.revenue), 0) as v from ledger_entries le
-    where le.tenant_id = ${tid} and le.job_order_id = ${joId} and le.source <> 'os' and le.ignored = false and le.is_open = false and le.revenue > 0`
+    select coalesce(sum(le.revenue) filter (where le.is_open = false), 0) as v,
+           coalesce(sum(le.revenue) filter (where le.is_open = true), 0) as aberto,
+           count(*) filter (where le.is_open = true)::int as n_abertos,
+           (min(le.entry_date) filter (where le.is_open = true))::text as desde
+    from ledger_entries le
+    where le.tenant_id = ${tid} and le.job_order_id = ${joId} and le.source <> 'os' and le.ignored = false and le.revenue > 0`
   const recebido = Math.round(Number(r?.v || 0) * 100) / 100
+  const porReceber = Math.round(Number(r?.aberto || 0) * 100) / 100
+  const lancado = Math.round((recebido + porReceber) * 100) / 100
+  const origem: 'quote' | 'ledger' | null = doOrcamento > 0 ? 'quote' : lancado > 0 ? 'ledger' : null
+  const total = doOrcamento > 0 ? doOrcamento : lancado
   const pago = jo.payment_status === 'paid'
   const quitado = pago || (total > 0 && total - recebido <= 1)
   const falta = quitado ? 0 : Math.round(Math.max(0, total - recebido) * 100) / 100
   const regra = t?.pay_before_delivery !== false
   return { status: jo.status as string, net, total, vatRate: iva.taxa, chargeVat: iva.cobra, workshopVatRate: iva.taxaOficina, recebido, falta, pago, quitado, regra,
+    origem, lancado, porReceber, nAbertos: Number(r?.n_abertos || 0), abertoDesde: (r?.desde as string | null) ?? null,
     unpaidOk: !!jo.unpaid_delivery_ok, unpaidBy: (jo.unpaid_delivery_by_name as string | null) ?? null, unpaidAt: jo.unpaid_delivery_at ?? null, unpaidNote: (jo.unpaid_delivery_note as string | null) ?? null,
     podeSair: !regra || quitado || !!jo.unpaid_delivery_ok,
     paymentStatus: (jo.payment_status as string | null) || 'unpaid', paidAmount: jo.paid_amount ?? null, paidMethod: jo.paid_method ?? null, paidAt: jo.paid_at ?? null }
@@ -375,9 +388,12 @@ export async function osRoutes(app: FastifyInstance) {
     return withTenant(req.user.tid, async (tx) => {
       const p = await pagamentoDoCarro(tx, req.user.tid, joId)
       if (!p) return { total: 0, vatRate: 0, chargeVat: false, workshopVatRate: 0, net: 0, paymentStatus: 'unpaid', paidAmount: null, paidMethod: null, paidAt: null, received: 0, missing: 0, settled: false,
+                       totalFrom: null, launched: 0, pendingLaunched: 0, pendingCount: 0, pendingSince: null,
                        payBeforeDelivery: false, unpaidOk: false, unpaidBy: null, unpaidAt: null, unpaidNote: null, canLeave: true, status: null }
       return { total: p.total, vatRate: p.vatRate, chargeVat: p.chargeVat, workshopVatRate: p.workshopVatRate, net: p.net, paymentStatus: p.paymentStatus, paidAmount: p.paidAmount, paidMethod: p.paidMethod, paidAt: p.paidAt,
                received: p.recebido, missing: p.falta, settled: p.quitado, payBeforeDelivery: p.regra,
+               // (v126) de onde vem o total ('quote' | 'ledger') e o que já está lançado para este carro em Lançamentos
+               totalFrom: p.origem, launched: p.lancado, pendingLaunched: p.porReceber, pendingCount: p.nAbertos, pendingSince: p.abertoDesde,
                unpaidOk: p.unpaidOk, unpaidBy: p.unpaidBy, unpaidAt: p.unpaidAt, unpaidNote: p.unpaidNote, canLeave: p.podeSair, status: p.status }
     })
   })
@@ -420,15 +436,49 @@ export async function osRoutes(app: FastifyInstance) {
         if (pg.total > 0 && d.amount < esperado - 1)
           return reply.code(409).send({ error: `O cliente tem ${mt(esperado)} para pagar e só confirmaste ${mt(d.amount)}. Se pagou só uma parte, é o dono que autoriza a entrega.`, needsOwner: true, expected: esperado })
       }
+      // (v126) O que já estava lançado como «por receber» para este carro é ESTA dívida: salda-se, em vez de se lançar
+      // o mesmo dinheiro outra vez. Do mais antigo para o mais recente, enquanto o valor confirmado os cobrir por
+      // inteiro; só o que sobrar depois de todos nasce como lançamento novo (como dantes).
+      // Receber só PARTE de um «por receber» não se faz aqui: corrige-se o lançamento em Lançamentos.
+      const abertos = await tx`
+        select id, revenue from ledger_entries
+        where tenant_id = ${req.user.tid} and job_order_id = ${joId} and source <> 'os' and ignored = false and is_open = true and revenue > 0
+        order by entry_date, created_at for update`
+      let resto = Math.round(d.amount * 100)
+      const saldam: string[] = []
+      for (const e of abertos) {
+        const c = Math.round(Number(e.revenue) * 100)
+        if (c > resto + 100) break                      // tolerância de 1 MT, como no resto das contas do carro
+        saldam.push(e.id); resto = Math.max(0, resto - c)
+      }
+      if (saldam.length < abertos.length && resto > 100) {
+        const pend = abertos.reduce((a: number, e: any) => a + Number(e.revenue), 0)
+        return reply.code(409).send(dono
+          ? { error: `Este carro tem ${mt(pend)} lançados como «por receber» e ${mt(d.amount)} só cobre uma parte. Para receber uma parte, corrige o lançamento em Lançamentos (uma parte recebida, outra por receber).`, partial: true }
+          : { error: `O valor que está lançado para este carro (${mt(pend)}) não bate com o que confirmaste (${mt(d.amount)}). Confirma o valor certo com o dono.`, partial: true, needsOwner: true })
+      }
       await tx`insert into payments (tenant_id, job_order_id, amount, method, note, created_by)
         values (${req.user.tid}, ${joId}, ${d.amount}, ${d.method ?? null}, ${d.note?.trim() || null}, ${req.user.sub})`
       await tx`update job_orders set payment_status = 'paid', paid_amount = ${d.amount}, paid_method = ${d.method ?? null},
         paid_at = case when ${dia}::date is null or ${dia}::date >= current_date then now() else ${dia}::date + time '12:00' end,
         paid_by = ${req.user.sub} where id = ${joId} and tenant_id = ${req.user.tid}`
-      await syncCarPaymentToLedger(tx, req.user.tid, joId, req.user.sub, d.amount, d.method ?? null,
+      if (saldam.length) {
+        // quem confirma na entrega (sem ser o dono) deixa-os recebidos mas «por confirmar», como os outros pagamentos de carros
+        const jaConf = dono && await donoConfirma(tx, req.user.tid)
+        await tx`
+          update ledger_entries set is_open = false, settled_on = coalesce(${dia}::date, current_date), settled_by_os = true,
+            payment_method = coalesce(${d.method ? (METHOD_FROM_OS[d.method] || null) : null}, payment_method),
+            validated_at = case when ${jaConf} and not validated then now() else validated_at end,
+            validated_by = case when ${jaConf} and not validated then ${req.user.sub}::uuid else validated_by end,
+            validated = validated or ${jaConf}, updated_at = now()
+          where tenant_id = ${req.user.tid} and id = any(${'{' + saldam.join(',') + '}'}::uuid[]) and is_open = true`
+      }
+      // o que sobrar (o cliente pagou mais do que estava lançado, ou não havia nada lançado) entra como dantes
+      await syncCarPaymentToLedger(tx, req.user.tid, joId, req.user.sub, resto > 100 || !saldam.length ? resto / 100 : 0, d.method ?? null,
         { paidOn: dia, vatIncluded: comIvaPag, byOwner: can(req.user.perms, 'pricing:manage') })
-      await audit(tx, req.user.tid, req.user.sub, 'os.paid', 'job_order', joId, { amount: d.amount, method: d.method, paidOn: dia, vatIncluded: comIvaPag })
-      return reply.send({ ok: true })
+      await audit(tx, req.user.tid, req.user.sub, 'os.paid', 'job_order', joId, { amount: d.amount, method: d.method, paidOn: dia, vatIncluded: comIvaPag,
+        ...(saldam.length ? { saldouPorReceber: saldam.length } : {}) })
+      return reply.send({ ok: true, settledPending: saldam.length })
     })
   })
 
@@ -461,6 +511,10 @@ export async function osRoutes(app: FastifyInstance) {
     return withTenant(req.user.tid, async (tx) => {
       await tx`update job_orders set payment_status = 'unpaid', paid_amount = null, paid_method = null, paid_at = null, paid_by = null
         where id = ${joId} and tenant_id = ${req.user.tid}`
+      // (v126) Os «por receber» que o pagamento tinha saldado voltam a ficar por receber (menos os que entretanto
+      // foram conferidos com uma linha do extracto: esse dinheiro entrou mesmo).
+      await tx`update ledger_entries set is_open = true, settled_on = null, settled_by_os = false, validated = false, validated_at = null, validated_by = null, updated_at = now()
+        where tenant_id = ${req.user.tid} and job_order_id = ${joId} and settled_by_os = true and statement_line_id is null`
       await syncCarPaymentToLedger(tx, req.user.tid, joId, req.user.sub, null, null)
       await audit(tx, req.user.tid, req.user.sub, 'os.unpaid', 'job_order', joId, {})
       return reply.send({ ok: true })
