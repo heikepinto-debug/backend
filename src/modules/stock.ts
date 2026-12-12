@@ -10,6 +10,7 @@
 //   stock:read      artigos, quantidades e PREÇO DE VENDA (o gerente)
 //   stock:use       tirar e devolver peças para carros (o gerente)
 //   stock:manage    criar e mudar artigos, dar entrada, contar, colar (o dono)
+//                   e, desde o v128, o que vai para a loja online e as fotografias
 //   pricing:manage  o CUSTO, o valor do stock e a lista do que saiu (o dono)
 // O custo nunca sai numa resposta para quem não tem pricing:manage, nem
 // vai para o registo de quem mexeu.
@@ -18,9 +19,11 @@
 // ============================================================
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
-import { withTenant, audit, can } from '../lib/core.js'
+import { randomUUID } from 'node:crypto'
+import { withTenant, audit, can, supabase } from '../lib/core.js'
 import { n2, n3, normSku, quantoHa, carroFechadoParaPecas, stockPorVer } from '../lib/stock.js'
 import { pagamentoDoCarro } from './os.js'
+import { SHOP_BUCKET, FOTOS_POR_ARTIGO, urlPublico, garantirEspacoDaLoja, fotosDosArtigos, apagarFicheirosDeFotos, referenciasDoFicheiro } from '../lib/loja.js'
 
 function guard(perm: string) {
   return async (req: any, reply: any) => {
@@ -39,15 +42,24 @@ const KIND_LABEL: Record<string, string> = { in: 'Chegou mercadoria', out_car: '
 // Um artigo como sai para o ecrã. O custo só vai para o dono.
 function artigo(r: any, dono: boolean) {
   const o: any = { id: r.id, sku: r.sku, name: r.name, brand: r.brand, unit: r.unit, salePrice: numOuNull(r.sale_price),
-                   location: r.location, notes: r.notes, active: r.active, qty: n3(r.qty) }
+                   location: r.location, notes: r.notes, active: r.active, qty: n3(r.qty),
+                   shop: !!r.shop, shopBackorder: !!r.shop_backorder, shopLeadDays: r.shop_lead_days ?? null,
+                   category: r.category ?? null, description: r.description ?? null, thumb: urlPublico(r.thumb) }
   if (dono) o.cost = numOuNull(r.cost)
   return o
 }
-// Cada palavra da procura tem de aparecer na referência (como escrita ou só letras e números), no nome ou na marca.
+// Cada palavra da procura tem de aparecer na referência (como escrita ou só letras e números), no nome, na marca ou na categoria.
 // Sem olhar a acentos nem a maiúsculas: «oleo» encontra «Óleo» e «travao» encontra «travão», como na procura dos carros.
 function padroes(q: string): string[] {
   return q.trim().split(/\s+/).filter(Boolean).slice(0, 6).map(p => '%' + p.replace(/[\\%_]/g, '\\$&') + '%')
 }
+
+// As categorias que a oficina já usou, para o formulário as sugerir (e não nascerem «Filtros» e «filtros»).
+async function categoriasUsadas(tx: any, tid: string): Promise<string[]> {
+  const rows = await tx`select category, count(*) as n from stock_items where tenant_id = ${tid} and category is not null group by category order by count(*) desc, lower(category) limit 60`
+  return rows.map((r: any) => r.category)
+}
+const eJpeg = (b: Buffer) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff
 
 export async function stockRoutes(app: FastifyInstance) {
 
@@ -57,35 +69,42 @@ export async function stockRoutes(app: FastifyInstance) {
     const qs = req.query || {}
     const pat = padroes(String(qs.q || ''))
     const todos = gere && qs.all === '1'                          // os desactivados só os vê quem gere o stock
-    const so = ['instock', 'zero'].includes(qs.only) ? qs.only : ''
+    const so = ['instock', 'zero', 'shop', 'shop_noprice', 'shop_nophoto'].includes(qs.only) ? qs.only : ''
     const limite = Math.min(Math.max(parseInt(String(qs.limit || '60'), 10) || 60, 1), 200)
     const desde = Math.max(parseInt(String(qs.offset || '0'), 10) || 0, 0)
     return withTenant(tid, async (tx) => {
       const rows = await tx`
-        select i.id, i.sku, i.name, i.brand, i.unit, i.sale_price, i.cost, i.location, i.notes, i.active, coalesce(m.q, 0) as qty
+        select i.id, i.sku, i.name, i.brand, i.unit, i.sale_price, i.cost, i.location, i.notes, i.active,
+               i.shop, i.shop_backorder, i.shop_lead_days, i.category, coalesce(m.q, 0) as qty, f.p as thumb
         from stock_items i
         left join lateral (select sum(qty) as q from stock_moves where tenant_id = ${tid} and item_id = i.id) m on true
+        left join lateral (select coalesce(thumb_path, path) as p from stock_item_photos
+                           where tenant_id = ${tid} and item_id = i.id order by position, created_at, id limit 1) f on true
         where i.tenant_id = ${tid}
           ${todos ? tx`` : tx`and i.active = true`}
-          ${pat.length ? tx`and unaccent(i.sku || ' ' || i.sku_norm || ' ' || i.name || ' ' || coalesce(i.brand, '')) ilike all(select unaccent(p) from unnest(${pat}::text[]) p)` : tx``}
-          ${so === 'instock' ? tx`and coalesce(m.q, 0) > 0` : so === 'zero' ? tx`and coalesce(m.q, 0) <= 0` : tx``}
+          ${pat.length ? tx`and unaccent(i.sku || ' ' || i.sku_norm || ' ' || i.name || ' ' || coalesce(i.brand, '') || ' ' || coalesce(i.category, '')) ilike all(select unaccent(p) from unnest(${pat}::text[]) p)` : tx``}
+          ${so === 'instock' ? tx`and coalesce(m.q, 0) > 0` : so === 'zero' ? tx`and coalesce(m.q, 0) <= 0`
+            : so === 'shop' ? tx`and i.shop` : so === 'shop_noprice' ? tx`and i.shop and (i.sale_price is null or i.sale_price <= 0)`
+            : so === 'shop_nophoto' ? tx`and i.shop and f.p is null` : tx``}
         order by lower(i.name), i.sku
         limit ${limite + 1} offset ${desde}`
       const [t] = await tx`select vat_rate from tenants where id = ${tid}`
       const base = { items: rows.slice(0, limite).map((r: any) => artigo(r, dono)), more: rows.length > limite, vatRate: Number(t?.vat_rate || 0),
-                     canManage: gere, canUse: can(req.user.perms, 'stock:use'), canCost: dono }
+                     canManage: gere, canUse: can(req.user.perms, 'stock:use'), canCost: dono, canShop: can(req.user.perms, 'shop:manage') }
       // quem só procura (o «+ Peça» do carro, a página seguinte da lista) não precisa do resumo: poupa-se a conta do stock inteiro
       if (qs.nosum === '1') return base
+      if (gere) (base as any).categories = await categoriasUsadas(tx, tid)
       const [s] = await tx`
         select count(*) filter (where i.active)::int as n,
                count(*) filter (where i.active and coalesce(m.q, 0) < 0)::int as negativos,
                count(*) filter (where i.active and i.sale_price is null)::int as sem_preco,
                coalesce(sum(greatest(coalesce(m.q, 0), 0) * coalesce(i.cost, 0)) filter (where i.active), 0) as valor,
-               count(*) filter (where i.active and coalesce(m.q, 0) > 0 and i.cost is null)::int as sem_custo
+               count(*) filter (where i.active and coalesce(m.q, 0) > 0 and i.cost is null)::int as sem_custo,
+               count(*) filter (where i.active and i.shop)::int as na_loja
         from stock_items i
         left join lateral (select sum(qty) as q from stock_moves where tenant_id = ${tid} and item_id = i.id) m on true
         where i.tenant_id = ${tid}`
-      const summary: any = { items: s?.n || 0, negatives: s?.negativos || 0 }
+      const summary: any = { items: s?.n || 0, negatives: s?.negativos || 0, shop: s?.na_loja || 0 }
       if (dono) { summary.value = n2(s?.valor); summary.noCost = s?.sem_custo || 0; summary.noPrice = s?.sem_preco || 0; summary.parts = (await stockPorVer(tx, tid)).pecas }
       return { ...base, summary }
     })
@@ -118,6 +137,8 @@ export async function stockRoutes(app: FastifyInstance) {
       const [t] = await tx`select vat_rate from tenants where id = ${tid}`
       return {
         item: artigo(r, dono), vatRate: Number(t?.vat_rate || 0), canManage: can(req.user.perms, 'stock:manage'), canCost: dono,
+        photos: (await fotosDosArtigos(tx, tid, [r.id])).get(r.id) || [], maxPhotos: FOTOS_POR_ARTIGO,
+        ...(can(req.user.perms, 'stock:manage') ? { categories: await categoriasUsadas(tx, tid) } : {}),
         moves: moves.map((m: any) => ({ id: m.id, kind: m.kind, label: KIND_LABEL[m.kind] || m.kind, qty: n3(m.qty), note: m.note, at: m.created_at, by: m.by_name,
           car: m.jo_id ? { id: m.jo_id, number: m.number, plate: m.plate } : null, ...(dono ? { unitCost: numOuNull(m.unit_cost) } : {}) })),
         onCars: emCarros.map((c: any) => ({ id: c.jo_id, number: c.number, plate: c.plate, qty: n3(c.qty) })),
@@ -130,19 +151,32 @@ export async function stockRoutes(app: FastifyInstance) {
     sku: z.string().trim().min(1).max(60), name: z.string().trim().min(1).max(160),
     brand: txt(80), unit: txt(12), salePrice: dinheiro.nullable().optional(), cost: dinheiro.nullable().optional(),
     location: txt(80), notes: txt(500), qty: z.number().min(0).max(9_999_999).nullable().optional(),
+    // a loja online (v128)
+    shop: z.boolean().optional(), shopBackorder: z.boolean().optional(),
+    shopLeadDays: z.number().int().min(1).max(365).nullable().optional(), category: txt(80), description: txt(4000),
   })
+  // o que dizer quando um dos campos da loja vem mal
+  const recusaDaLoja = (e: z.ZodError): string | null => {
+    const campos = e.issues.map(i => String(i.path[0]))
+    if (campos.includes('shopLeadDays')) return 'O prazo de entrega é em dias inteiros, de 1 a 365.'
+    if (campos.includes('description')) return 'A descrição é comprida demais (cabem 4000 letras).'
+    if (campos.includes('category')) return 'A categoria é comprida demais (cabem 80 letras).'
+    return null
+  }
   app.post('/stock/items', { preHandler: [guard('stock:manage')] }, async (req: any, reply) => {
     const b = corpoArtigo.safeParse(req.body)
-    if (!b.success) return reply.code(400).send({ error: 'O artigo precisa de referência e de nome. Os valores escrevem-se sem sinal de menos.' })
+    if (!b.success) return reply.code(400).send({ error: recusaDaLoja(b.error) || 'O artigo precisa de referência e de nome. Os valores escrevem-se sem sinal de menos.' })
     const d = b.data, tid = req.user.tid, dono = can(req.user.perms, 'pricing:manage')
     if (!normSku(d.sku)) return reply.code(400).send({ error: 'A referência tem de ter pelo menos uma letra ou um número.' })
     return withTenant(tid, async (tx) => {
       const [ja] = await tx`select name from stock_items where tenant_id = ${tid} and sku_norm = ${normSku(d.sku)}`
       if (ja) return reply.code(409).send({ error: `Já existe um artigo com essa referência: ${ja.name}.` })
       const [r] = await tx`
-        insert into stock_items (tenant_id, sku, name, brand, unit, sale_price, cost, location, notes, created_by)
+        insert into stock_items (tenant_id, sku, name, brand, unit, sale_price, cost, location, notes, created_by,
+                                 shop, shop_backorder, shop_lead_days, category, description)
         values (${tid}, ${d.sku}, ${d.name}, ${limpo(d.brand)}, ${limpo(d.unit) || 'un'}, ${d.salePrice ?? null}, ${dono ? (d.cost ?? null) : null},
-                ${limpo(d.location)}, ${limpo(d.notes)}, ${req.user.sub})
+                ${limpo(d.location)}, ${limpo(d.notes)}, ${req.user.sub},
+                ${d.shop === true}, ${d.shopBackorder === true}, ${d.shopLeadDays ?? null}, ${limpo(d.category)}, ${limpo(d.description)})
         returning *`
       const q = n3(d.qty || 0)
       if (q > 0) await tx`insert into stock_moves (tenant_id, item_id, kind, qty, unit_cost, note, created_by)
@@ -155,7 +189,7 @@ export async function stockRoutes(app: FastifyInstance) {
   // ── Mudar um artigo ─────────────────────────────────────────
   app.patch('/stock/items/:id', { preHandler: [guard('stock:manage')] }, async (req: any, reply) => {
     const b = corpoArtigo.omit({ qty: true }).partial().extend({ active: z.boolean().optional() }).safeParse(req.body)
-    if (!b.success) return reply.code(400).send({ error: 'Valores inválidos. A referência e o nome não podem ficar vazios; os valores escrevem-se sem sinal de menos.' })
+    if (!b.success) return reply.code(400).send({ error: recusaDaLoja(b.error) || 'Valores inválidos. A referência e o nome não podem ficar vazios; os valores escrevem-se sem sinal de menos.' })
     const d = b.data, tid = req.user.tid, dono = can(req.user.perms, 'pricing:manage')
     return withTenant(tid, async (tx) => {
       const [r] = await tx`select * from stock_items where id = ${req.params.id} and tenant_id = ${tid} for update`
@@ -172,12 +206,22 @@ export async function stockRoutes(app: FastifyInstance) {
         cost: dono && d.cost !== undefined ? d.cost : r.cost,                       // o custo só o dono muda
         location: d.location !== undefined ? limpo(d.location) : r.location, notes: d.notes !== undefined ? limpo(d.notes) : r.notes,
         active: d.active ?? r.active,
+        shop: d.shop ?? r.shop, shop_backorder: d.shopBackorder ?? r.shop_backorder,
+        shop_lead_days: d.shopLeadDays !== undefined ? d.shopLeadDays : r.shop_lead_days,
+        category: d.category !== undefined ? limpo(d.category) : r.category, description: d.description !== undefined ? limpo(d.description) : r.description,
       }
+      // um artigo que sai da loja fica com a hora a que saiu, para a loja saber que deixou de se vender
+      const saiuDaLoja = r.shop && !novo.shop
       const [u] = await tx`
         update stock_items set sku = ${novo.sku}, name = ${novo.name}, brand = ${novo.brand}, unit = ${novo.unit}, sale_price = ${novo.sale_price},
-               cost = ${novo.cost}, location = ${novo.location}, notes = ${novo.notes}, active = ${novo.active}, updated_at = now()
+               cost = ${novo.cost}, location = ${novo.location}, notes = ${novo.notes}, active = ${novo.active},
+               shop = ${novo.shop}, shop_backorder = ${novo.shop_backorder}, shop_lead_days = ${novo.shop_lead_days},
+               category = ${novo.category}, description = ${novo.description},
+               shop_off_at = ${novo.shop ? null : saiuDaLoja ? tx`now()` : (r.shop_off_at ?? null)}, updated_at = now()
         where id = ${r.id} and tenant_id = ${tid} returning *`
       const mudou = ['sku', 'name', 'brand', 'unit', 'location', 'notes', 'active'].filter(k => String((novo as any)[k] ?? '') !== String(r[k] ?? ''))
+      for (const [k, nome] of [['shop', 'na loja'], ['shop_backorder', 'por encomenda'], ['shop_lead_days', 'prazo'], ['category', 'categoria'], ['description', 'descrição']])
+        if (String((novo as any)[k] ?? '') !== String(r[k] ?? '')) mudou.push(nome)
       if (Number(novo.sale_price ?? -1) !== Number(r.sale_price ?? -1)) mudou.push('preço de venda')
       if (Number(novo.cost ?? -1) !== Number(r.cost ?? -1)) mudou.push('custo')
       await audit(tx, tid, req.user.sub, 'stock.item_update', 'stock_item', r.id, { sku: u.sku, mudou })
@@ -188,16 +232,20 @@ export async function stockRoutes(app: FastifyInstance) {
   // ── Apagar um artigo: só enquanto nunca mexeu ───────────────
   app.delete('/stock/items/:id', { preHandler: [guard('stock:manage')] }, async (req: any, reply) => {
     const tid = req.user.tid
-    return withTenant(tid, async (tx) => {
+    let fotos: any[] = []
+    const fim = await withTenant(tid, async (tx) => {
       const [r] = await tx`select id, sku, name from stock_items where id = ${req.params.id} and tenant_id = ${tid} for update`
       if (!r) return reply.code(404).send({ error: 'Artigo não encontrado' })
       const [{ n }] = await tx`select (select count(*) from stock_moves where tenant_id = ${tid} and item_id = ${r.id})
                                     + (select count(*) from job_service_items where tenant_id = ${tid} and stock_item_id = ${r.id}) as n`
       if (Number(n) > 0) return reply.code(409).send({ error: 'Este artigo já tem movimentos: fica na história. Em vez de o apagar, desactiva-o.' })
+      fotos = await tx`select path, thumb_path from stock_item_photos where tenant_id = ${tid} and item_id = ${r.id}`
       await tx`delete from stock_items where id = ${r.id} and tenant_id = ${tid}`
       await audit(tx, tid, req.user.sub, 'stock.item_delete', 'stock_item', r.id, { sku: r.sku, nome: r.name })
       return reply.send({ ok: true })
     })
+    await apagarFicheirosDeFotos(fotos)       // só depois de o artigo estar mesmo apagado
+    return fim
   })
 
   // ── Entrada de mercadoria e contagem ────────────────────────
@@ -240,19 +288,21 @@ export async function stockRoutes(app: FastifyInstance) {
   // Artigo novo: cria-se, com a quantidade que vier como quantidade inicial. Artigo que já existe (mesma referência):
   // actualiza-se o que vier preenchido, e a QUANTIDADE NÃO MEXE — para isso há a entrada e a contagem.
   // dryRun diz o que ia acontecer, sem gravar. A gravar, é tudo ou nada.
-  app.post('/stock/import', { bodyLimit: 4 * 1024 * 1024, preHandler: [guard('stock:manage')] }, async (req: any, reply) => {
+  app.post('/stock/import', { bodyLimit: 10 * 1024 * 1024, preHandler: [guard('stock:manage')] }, async (req: any, reply) => {
     const linha = z.object({
       sku: z.string().trim().max(60), name: z.string().trim().max(160).nullable().optional(), brand: txt(80), unit: txt(12),
       salePrice: dinheiro.nullable().optional(), cost: dinheiro.nullable().optional(), qty: z.number().min(0).max(9_999_999).nullable().optional(),
       location: txt(80), notes: txt(500),
+      shop: z.boolean().nullable().optional(), shopBackorder: z.boolean().nullable().optional(),
+      shopLeadDays: z.number().int().min(1).max(365).nullable().optional(), category: txt(80), description: txt(4000),
     })
     const b = z.object({ rows: z.array(linha).min(1).max(2000), dryRun: z.boolean().optional() }).safeParse(req.body)
     if (!b.success) return reply.code(400).send({ error: 'Não consegui ler as linhas. Cola até 2000 artigos de cada vez, com a referência e o nome.' })
     const tid = req.user.tid, dono = can(req.user.perms, 'pricing:manage'), ensaio = b.data.dryRun === true
     return withTenant(tid, async (tx) => {
-      const existentes = new Map<string, any>((await tx`select id, sku_norm, name from stock_items where tenant_id = ${tid}`).map((r: any) => [r.sku_norm, r]))
+      const existentes = new Map<string, any>((await tx`select id, sku_norm, name, shop from stock_items where tenant_id = ${tid}`).map((r: any) => [r.sku_norm, r]))
       const vistos = new Set<string>(), erros: { row: number; error: string }[] = []
-      let novos = 0, actualizados = 0, comQtd = 0, qtdIgnorada = 0
+      let novos = 0, actualizados = 0, comQtd = 0, qtdIgnorada = 0, paraLoja = 0
       const plano: { r: z.infer<typeof linha>; norm: string; ex: any }[] = []
       b.data.rows.forEach((r, i) => {
         const norm = normSku(r.sku), ex = existentes.get(norm)
@@ -262,8 +312,9 @@ export async function stockRoutes(app: FastifyInstance) {
         if (!ex && !limpo(r.name)) return erros.push({ row: i + 1, error: `falta o nome do artigo ${r.sku}` })
         plano.push({ r, norm, ex })
         if (ex) { actualizados++; if ((r.qty || 0) > 0) qtdIgnorada++ } else { novos++; if ((r.qty || 0) > 0) comQtd++ }
+        if (r.shop === true) paraLoja++
       })
-      const resumo = { created: novos, updated: actualizados, withQty: comQtd, qtyIgnored: qtdIgnorada, errors: erros }
+      const resumo = { created: novos, updated: actualizados, withQty: comQtd, qtyIgnored: qtdIgnorada, toShop: paraLoja, errors: erros }
       if (ensaio) return reply.send({ ok: erros.length === 0, dryRun: true, ...resumo })
       if (erros.length) return reply.code(400).send({ error: 'Há linhas com erro. Nada foi gravado.', ...resumo })
       for (const { r, ex } of plano) {
@@ -271,13 +322,19 @@ export async function stockRoutes(app: FastifyInstance) {
           await tx`update stock_items set
                      name = coalesce(${limpo(r.name)}, name), brand = coalesce(${limpo(r.brand)}, brand), unit = coalesce(${limpo(r.unit)}, unit),
                      sale_price = coalesce(${r.salePrice ?? null}, sale_price), cost = coalesce(${dono ? (r.cost ?? null) : null}, cost),
-                     location = coalesce(${limpo(r.location)}, location), notes = coalesce(${limpo(r.notes)}, notes), updated_at = now()
+                     location = coalesce(${limpo(r.location)}, location), notes = coalesce(${limpo(r.notes)}, notes),
+                     shop = coalesce(${r.shop ?? null}, shop), shop_backorder = coalesce(${r.shopBackorder ?? null}, shop_backorder),
+                     shop_lead_days = coalesce(${r.shopLeadDays ?? null}, shop_lead_days),
+                     category = coalesce(${limpo(r.category)}, category), description = coalesce(${limpo(r.description)}, description),
+                     shop_off_at = ${r.shop === true ? null : r.shop === false && ex.shop ? tx`now()` : tx`shop_off_at`}, updated_at = now()
                    where id = ${ex.id} and tenant_id = ${tid}`
         } else {
           const [n] = await tx`
-            insert into stock_items (tenant_id, sku, name, brand, unit, sale_price, cost, location, notes, created_by)
+            insert into stock_items (tenant_id, sku, name, brand, unit, sale_price, cost, location, notes, created_by,
+                                     shop, shop_backorder, shop_lead_days, category, description)
             values (${tid}, ${r.sku}, ${limpo(r.name)}, ${limpo(r.brand)}, ${limpo(r.unit) || 'un'}, ${r.salePrice ?? null}, ${dono ? (r.cost ?? null) : null},
-                    ${limpo(r.location)}, ${limpo(r.notes)}, ${req.user.sub})
+                    ${limpo(r.location)}, ${limpo(r.notes)}, ${req.user.sub},
+                    ${r.shop === true}, ${r.shopBackorder === true}, ${r.shopLeadDays ?? null}, ${limpo(r.category)}, ${limpo(r.description)})
             returning id`
           const q = n3(r.qty || 0)
           if (q > 0) await tx`insert into stock_moves (tenant_id, item_id, kind, qty, unit_cost, note, created_by)
@@ -466,6 +523,111 @@ export async function stockRoutes(app: FastifyInstance) {
       } else await audit(tx, tid, req.user.sub, 'job_service.part_remove', 'job_service_item', l.id, { peca: l.label, carro: l.number })
       await tx`delete from job_service_items where id = ${l.id} and tenant_id = ${tid}`
       return reply.send({ ok: true, ...(ha != null ? { onHand: ha, returned: true } : {}) })
+    })
+  })
+
+  // ══ FOTOGRAFIAS DOS ARTIGOS (v128) ══════════════════════════
+  // Quem gere o stock junta, ordena e tira fotografias. Os ficheiros são PÚBLICOS (vão aparecer na loja online) e vivem
+  // num espaço próprio, separado do das fotografias dos carros. A fotografia chega já reduzida e em JPEG (é a aplicação
+  // que a prepara), com uma miniatura para as listas. A primeira fotografia de um artigo é a principal.
+  app.post('/stock/items/:id/photos', { bodyLimit: 6 * 1024 * 1024, preHandler: [guard('stock:manage')] }, async (req: any, reply) => {
+    const b = z.object({
+      imageBase64: z.string().min(100).max(4_200_000), thumbBase64: z.string().min(100).max(400_000).nullable().optional(),
+      width: z.number().int().min(1).max(20000).nullable().optional(), height: z.number().int().min(1).max(20000).nullable().optional(),
+    }).safeParse(req.body)
+    if (!b.success) return reply.code(400).send({ error: 'Fotografia em falta ou grande demais.' })
+    const tid = req.user.tid
+    const img = Buffer.from(b.data.imageBase64, 'base64'), mini = b.data.thumbBase64 ? Buffer.from(b.data.thumbBase64, 'base64') : null
+    if (!eJpeg(img) || (mini && !eJpeg(mini))) return reply.code(400).send({ error: 'A fotografia tem de ser uma imagem JPEG.' })
+    const it: any = await withTenant(tid, async (tx) => {
+      const [r] = await tx`select id, sku, name from stock_items where id = ${req.params.id} and tenant_id = ${tid}`
+      if (!r) return null
+      const [c] = await tx`select count(*)::int as n from stock_item_photos where tenant_id = ${tid} and item_id = ${r.id}`
+      return { ...r, n: c?.n || 0 }
+    })
+    if (!it) return reply.code(404).send({ error: 'Artigo não encontrado' })
+    const cheio = `Este artigo já tem ${FOTOS_POR_ARTIGO} fotografias, que é o máximo. Tira uma para juntar outra.`
+    if (it.n >= FOTOS_POR_ARTIGO) return reply.code(409).send({ error: cheio })
+    const falta = await garantirEspacoDaLoja()
+    if (falta) return reply.code(503).send({ error: falta })
+    const pid = randomUUID()
+    const path = `${tid}/${it.id}/${pid}.jpg`
+    let tpath: string | null = mini ? `${tid}/${it.id}/${pid}_m.jpg` : null
+    const up = await supabase.storage.from(SHOP_BUCKET).upload(path, img, { contentType: 'image/jpeg', cacheControl: '31536000' })
+    if (up.error) return reply.code(500).send({ error: 'Não foi possível guardar a fotografia. Tenta outra vez.' })
+    if (mini && tpath) {
+      const t = await supabase.storage.from(SHOP_BUCKET).upload(tpath, mini, { contentType: 'image/jpeg', cacheControl: '31536000' })
+      if (t.error) tpath = null                                   // sem miniatura mostra-se a fotografia inteira
+    }
+    const fim: any = await withTenant(tid, async (tx) => {
+      const [r] = await tx`select id from stock_items where id = ${it.id} and tenant_id = ${tid} for update`     // um pedido de cada vez por artigo
+      if (!r) return { code: 404, error: 'Artigo não encontrado' }
+      const [c] = await tx`select count(*)::int as n, coalesce(max(position), -1) as p from stock_item_photos where tenant_id = ${tid} and item_id = ${it.id}`
+      if ((c?.n || 0) >= FOTOS_POR_ARTIGO) return { code: 409, error: cheio }
+      await tx`insert into stock_item_photos (id, tenant_id, item_id, path, thumb_path, width, height, bytes, position, created_by)
+               values (${pid}, ${tid}, ${it.id}, ${path}, ${tpath}, ${b.data.width ?? null}, ${b.data.height ?? null}, ${img.length}, ${Number(c?.p ?? -1) + 1}, ${req.user.sub})`
+      await tx`update stock_items set updated_at = now() where id = ${it.id} and tenant_id = ${tid}`               // a loja fica a saber que o artigo mudou
+      await audit(tx, tid, req.user.sub, 'stock.photo_add', 'stock_item', it.id, { sku: it.sku })
+      return { code: 201, n: (c?.n || 0) + 1 }
+    })
+    if (fim.code !== 201) { await apagarFicheirosDeFotos([{ path, thumb_path: tpath }]); return reply.code(fim.code).send({ error: fim.error }) }
+    const url = urlPublico(path) as string
+    return reply.code(201).send({ ok: true, photo: { id: pid, url, thumbUrl: urlPublico(tpath) || url, width: b.data.width ?? null, height: b.data.height ?? null }, photos: fim.n })
+  })
+
+  // Pôr uma fotografia como a principal (a primeira).
+  app.post('/stock/photos/:pid/main', { preHandler: [guard('stock:manage')] }, async (req: any, reply) => {
+    const tid = req.user.tid
+    return withTenant(tid, async (tx) => {
+      const [f] = await tx`select p.id, p.item_id, i.sku from stock_item_photos p join stock_items i on i.id = p.item_id where p.id = ${req.params.pid} and p.tenant_id = ${tid}`
+      if (!f) return reply.code(404).send({ error: 'Fotografia não encontrada' })
+      await tx`select id from stock_items where id = ${f.item_id} and tenant_id = ${tid} for update`
+      await tx`update stock_item_photos set position = (select coalesce(min(position), 0) - 1 from stock_item_photos where tenant_id = ${tid} and item_id = ${f.item_id})
+               where id = ${f.id} and tenant_id = ${tid}`
+      await tx`update stock_items set updated_at = now() where id = ${f.item_id} and tenant_id = ${tid}`
+      await audit(tx, tid, req.user.sub, 'stock.photo_main', 'stock_item', f.item_id, { sku: f.sku })
+      return reply.send({ ok: true, photos: (await fotosDosArtigos(tx, tid, [f.item_id])).get(f.item_id) || [] })
+    })
+  })
+
+  // Tirar uma fotografia de um artigo.
+  app.delete('/stock/photos/:pid', { preHandler: [guard('stock:manage')] }, async (req: any, reply) => {
+    const tid = req.user.tid
+    let fora: any[] = []
+    const fim = await withTenant(tid, async (tx) => {
+      const [f] = await tx`select p.id, p.item_id, p.path, p.thumb_path, i.sku from stock_item_photos p join stock_items i on i.id = p.item_id where p.id = ${req.params.pid} and p.tenant_id = ${tid}`
+      if (!f) return reply.code(404).send({ error: 'Fotografia não encontrada' })
+      await tx`delete from stock_item_photos where id = ${f.id} and tenant_id = ${tid}`
+      await tx`update stock_items set updated_at = now() where id = ${f.item_id} and tenant_id = ${tid}`
+      await audit(tx, tid, req.user.sub, 'stock.photo_remove', 'stock_item', f.item_id, { sku: f.sku })
+      fora = [f]
+      return reply.send({ ok: true, photos: (await fotosDosArtigos(tx, tid, [f.item_id])).get(f.item_id) || [] })
+    })
+    await apagarFicheirosDeFotos(fora)
+    return fim
+  })
+
+  // Fotografias em lote: a aplicação manda os NOMES dos ficheiros e o servidor diz de que artigo é cada um
+  // (o nome do ficheiro é a referência; ver referenciasDoFicheiro). Não grava nada: é só para a pessoa conferir
+  // antes de enviar. Depois cada fotografia sobe pelo caminho normal, uma a uma.
+  app.post('/stock/photos/match', { preHandler: [guard('stock:manage')] }, async (req: any, reply) => {
+    const b = z.object({ names: z.array(z.string().max(200)).min(1).max(300) }).safeParse(req.body)
+    if (!b.success) return reply.code(400).send({ error: 'Escolhe até 300 fotografias de cada vez.' })
+    const tid = req.user.tid
+    const cands = b.data.names.map(n => referenciasDoFicheiro(n))
+    const norms = [...new Set(cands.flat().map(c => c.norm))]
+    return withTenant(tid, async (tx) => {
+      const rows = norms.length ? await tx`
+        select i.id, i.sku, i.sku_norm, i.name, i.active,
+               (select count(*)::int from stock_item_photos p where p.tenant_id = ${tid} and p.item_id = i.id) as n
+        from stock_items i where i.tenant_id = ${tid} and i.sku_norm = any(${norms})` : []
+      const porRef = new Map<string, any>((rows as any[]).map((r: any) => [r.sku_norm, r] as [string, any]))
+      const matches = b.data.names.map((name, k) => {
+        const c = cands[k].find(x => porRef.has(x.norm))
+        const r = c ? porRef.get(c.norm) : null
+        return { name, order: c ? c.ordem : 0, item: r ? { id: r.id, sku: r.sku, name: r.name, active: r.active, photos: r.n } : null }
+      })
+      return reply.send({ matches, maxPhotos: FOTOS_POR_ARTIGO })
     })
   })
 }
