@@ -30,6 +30,7 @@ import { statementRoutes } from './modules/statements.js'
 import { payrollRoutes } from './modules/payroll.js'
 import { stockRoutes } from './modules/stock.js'
 import { shopAdminRoutes, shopApiRoutes } from './modules/shop.js'
+import { handoverRoutes } from './modules/handover.js'
 import { sql } from './lib/core.js'
 import { PACOTE } from './lib/pacote.js'
 
@@ -103,6 +104,7 @@ await app.register(statementRoutes, { prefix: '/api/v1' })
 await app.register(payrollRoutes, { prefix: '/api/v1' })
 await app.register(stockRoutes, { prefix: '/api/v1' })
 await app.register(shopAdminRoutes, { prefix: '/api/v1' })
+await app.register(handoverRoutes, { prefix: '/api/v1' })       // o carro num fornecedor: como foi deixado e como voltou
 await app.register(shopApiRoutes, { prefix: '/api/v1/shop' })      // o servidor da loja online, com a chave da oficina
 await app.register(settingsRoutes, { prefix: '/api/v1' })
 await app.register(bulkRoutes, { prefix: '/api/v1' })

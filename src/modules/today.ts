@@ -11,6 +11,7 @@ import { withTenant, can } from '../lib/core.js'
 import { pagamentoDoCarro } from './os.js'
 import { expirarMarcacoes } from '../lib/marcacoes.js'
 import { stockPorVer } from '../lib/stock.js'
+import { seHouverIdas } from './handover.js'
 
 export async function todayRoutes(app: FastifyInstance) {
   app.get('/today', async (req: any, reply) => {
@@ -92,6 +93,31 @@ export async function todayRoutes(app: FastifyInstance) {
       if (dono) {
         const sv = await stockPorVer(tx, tid)
         if (sv.negativos + sv.pecas > 0) needs.push({ key: 'stock', count: sv.negativos + sv.pecas, cars: [], negatives: sv.negativos, parts: sv.pecas })
+      }
+
+      // (v129) Carros que estão num fornecedor — quem gere os carros: para nenhum ficar esquecido lá fora.
+      // «late» conta os que lá estão há mais dias do que o prazo de «parado» da oficina.
+      if (can(perms, 'os:manage')) {
+        const fora: any[] = await seHouverIdas(tx, (sp) => sp`
+          select jo.id, v.plate, v.brand, v.model, h.provider_name, h.out_at
+          from car_handovers h join job_orders jo on jo.id = h.job_order_id left join vehicles v on v.id = jo.vehicle_id
+          where h.tenant_id = ${tid} and h.status = 'out' and jo.status not in ('draft', 'delivered', 'cancelled')
+          order by h.out_at`, [])
+        if (fora.length) {
+          const [{ stale_days: prazoFora }] = await tx`select stale_days from tenants where id = ${tid}`
+          const diasFora = (d: any) => Math.max(0, Math.floor((Date.now() - new Date(d).getTime()) / 86400000))
+          needs.push({ key: 'outside', count: fora.length, late: fora.filter((r: any) => diasFora(r.out_at) >= prazoFora).length,
+                       cars: fora.slice(0, 3).map((r: any) => ({ ...mini(r), provider: r.provider_name, days: diasFora(r.out_at), since: r.out_at })) })
+        }
+      }
+      // (v129) Levantamentos em que alguma coisa não bateu, ainda por ver — só o dono.
+      if (dono) {
+        const mal: any[] = await seHouverIdas(tx, (sp) => sp`
+          select jo.id, v.plate, v.brand, v.model, h.provider_name
+          from car_handovers h join job_orders jo on jo.id = h.job_order_id left join vehicles v on v.id = jo.vehicle_id
+          where h.tenant_id = ${tid} and h.status = 'back' and h.back_result = 'problems' and h.seen_at is null and jo.status <> 'cancelled'
+          order by h.back_at desc`, [])
+        if (mal.length) needs.push({ key: 'handover_problems', count: mal.length, cars: mal.slice(0, 3).map((r: any) => ({ ...mini(r), provider: r.provider_name })) })
       }
 
       // Recepção: marcações de hoje (ou em atraso) e entradas por acabar.

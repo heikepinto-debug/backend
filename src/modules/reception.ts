@@ -11,6 +11,7 @@ import { normPlaca, ligarSoltosAoCarro } from '../lib/placa.js'
 import { expirarMarcacoes } from '../lib/marcacoes.js'
 import { abrirOS, reabrirQC } from '../lib/fluxo.js'
 import { devolverPecas } from '../lib/stock.js'
+import { seHouverIdas } from './handover.js'
 
 // Guard: exige permissão + módulo M1 activo
 function guard(perm: string) {
@@ -884,7 +885,10 @@ export async function receptionRoutes(app: FastifyInstance) {
                or jo.number ilike ${like})
         order by jo.received_at desc
         limit ${Math.min(Number(q.limit) || 50, 100)}`
-      return { data: rows }
+      // (v129) o carro está num fornecedor? em qual e desde quando. Lê-se à parte, para a lista nunca depender disto.
+      const fora: any[] = await seHouverIdas(tx, (sp) => sp`select job_order_id, provider_name, out_at from car_handovers where tenant_id = ${req.user.tid} and status = 'out'`, [])
+      const ondeEsta = new Map<string, any>(fora.map((h: any) => [h.job_order_id, h] as [string, any]))
+      return { data: rows.map((r: any) => ({ ...r, out_provider: ondeEsta.get(r.id)?.provider_name ?? null, out_since: ondeEsta.get(r.id)?.out_at ?? null })) }
     })
   })
 
@@ -904,6 +908,12 @@ export async function receptionRoutes(app: FastifyInstance) {
           const photos = await tx`select storage_path from reception_photos where job_order_id = ${joId}`
           const paths = photos.map((p: any) => p.storage_path).filter(Boolean)
           if (jo.entry_pdf_path) paths.push(jo.entry_pdf_path)
+          // (v129) e as fotografias e assinaturas das idas deste carro a fornecedores (os registos vão com o carro, em cascata)
+          paths.push(...await seHouverIdas(tx, async (sp) => {
+            const f = await sp`select p.storage_path from car_handover_photos p join car_handovers h on h.id = p.handover_id where h.job_order_id = ${joId} and h.tenant_id = ${req.user.tid}`
+            const a = await sp`select out_signature_path, back_signature_path from car_handovers where job_order_id = ${joId} and tenant_id = ${req.user.tid}`
+            return [...f.map((x: any) => x.storage_path), ...a.flatMap((x: any) => [x.out_signature_path, x.back_signature_path])].filter(Boolean) as string[]
+          }, [] as string[]))
           if (paths.length) { try { await supabase.storage.from(BUCKET).remove(paths) } catch {} }
           await tx`delete from reception_photos where job_order_id = ${joId}`
           // (v127) as peças que este carro tinha tirado do stock voltam para lá antes de o carro desaparecer
