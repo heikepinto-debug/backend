@@ -54,6 +54,7 @@
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { withTenant, audit, can, supabase, BUCKET } from '../lib/core.js'
+import { relatorioDoMes, pdfDoRelatorio } from '../lib/relatorio.js'
 import { ivaDoCarro } from './quote.js'
 import { folhaPrevista } from './payroll.js'
 import { carroDaMatricula, type CarroLigado } from '../lib/placa.js'
@@ -457,7 +458,8 @@ export async function contasDoMes(tx: any, tid: string, month: string, opts: { s
   const trend = Array.from({ length: 6 }, (_, i) => mSoma(month, i - 5)).map(mes => {
     const a = mes === month ? T : somaMes(contam, mes)
     return { month: mes, entrou: n2(a.entrou), receita: n2(a.receita), fixas: n2(a.fixas), variaveis: n2(a.custosCarros + a.despesasOficina - a.fixas),
-             lucroLiquido: n2(a.receita - a.custosCarros - a.despesasOficina), temDados: a.n > 0 }
+             lucroLiquido: n2(a.receita - a.custosCarros - a.despesasOficina), temDados: a.n > 0,
+             carros: 0, ticket: null as number | null }          // (v130) carros entregues com valor e ticket médio: preenchidos mais abaixo
   })
 
   // Custos fixos: o que a oficina paga todos os meses. Cada um está lançado neste mês, ou falta lançar.
@@ -584,14 +586,28 @@ export async function contasDoMes(tx: any, tid: string, month: string, opts: { s
 
   // Facturação — o que se facturou no mês, pago ou não: os carros entregues
   // (valor com IVA) e as outras receitas lançadas com data deste mês.
-  const entreguesUm = await tx`
-    select jo.charge_vat,
+  // (v130) Vêm também os entregues nos 5 meses anteriores, para o ticket médio de cada mês da evolução. Quem pede o ano
+  // inteiro (semFolha) chama esta conta mês a mês: aí basta o próprio mês.
+  const entregues6 = await tx`
+    select jo.charge_vat, to_char(jo.delivered_at, 'YYYY-MM') as m,
         coalesce((select sum(coalesce(s.price,0)) from job_services s where s.job_order_id = jo.id and s.tenant_id = ${tid} and s.status <> 'not_done'),0)
       + coalesce((select sum(coalesce(i.price,0)) from job_service_items i join job_services s on s.id = i.job_service_id
                   where s.job_order_id = jo.id and s.tenant_id = ${tid} and s.status <> 'not_done'),0)
       + coalesce((select sum(l.amount) from job_quote_lines l where l.job_order_id = jo.id and l.tenant_id = ${tid} and l.skipped = false),0) as net
     from job_orders jo
-    where jo.tenant_id = ${tid} and jo.status = 'delivered' and jo.delivered_at >= ${from}::date and jo.delivered_at < ${to}::date`
+    where jo.tenant_id = ${tid} and jo.status = 'delivered'
+      and jo.delivered_at >= ${opts.semFolha ? from : desde + '-01'}::date and jo.delivered_at < ${to}::date`
+  const entreguesUm = entregues6.filter((x: any) => x.m === month)
+  // TICKET MÉDIO (v130) — quanto deixa, em média, cada carro que sai: o trabalho facturado dos carros entregues no mês
+  // (sem IVA) a dividir pelos carros entregues COM valor. Um carro que saiu a zero (uma garantia, por exemplo) não é
+  // um «ticket»: fica de fora da média, e diz-se quantos foram.
+  const ticketDe = (linhas: any[]) => {
+    const com = linhas.filter((x: any) => Number(x.net) > 0.004)
+    const total = n2(com.reduce((a: number, x: any) => a + Number(x.net), 0))
+    return { carros: com.length, semValor: linhas.length - com.length, facturado: total, ticket: com.length ? n2(total / com.length) : null }
+  }
+  const tk = ticketDe(entreguesUm)
+  for (const t of trend) { const k = t.month === month ? tk : ticketDe(entregues6.filter((x: any) => x.m === t.month)); t.carros = k.carros; t.ticket = k.ticket }
   const entregues = [{ net: entreguesUm.reduce((a: number, x: any) => a + Number(x.net || 0), 0), n: entreguesUm.length,
                        bruto: entreguesUm.reduce((a: number, x: any) => a + Number(x.net || 0) * ivaDe(x.charge_vat), 0) }]
   // (v126) Um carro com valor no orçamento factura pelo orçamento, no mês em que sai (acima). Um lançamento de um
@@ -655,6 +671,8 @@ export async function contasDoMes(tx: any, tid: string, month: string, opts: { s
   return {
     month, vatRate: Number(vat || 0),
     results: { facturacao, facturacaoSemIva, facturadoCarros, carrosEntregues: entregues[0]?.n || 0,
+               // (v130) ticket médio: facturado dos carros entregues com valor (sem IVA) ÷ esses carros
+               carrosFacturados: tk.carros, carrosSemValor: tk.semValor, facturadoCarrosSemIva: tk.facturado, ticketMedio: tk.ticket,
                entrou: n2(entrou), saiu: n2(saiu),
                receita: n2(receita), custosCarros: n2(custosCarros),
                lucro: n2(receita - custosCarros), despesasOficina: n2(despesasOficina), despesasFixas: n2(T.fixas),
@@ -1405,6 +1423,42 @@ export async function ledgerRoutes(app: FastifyInstance) {
     return withTenant(req.user.tid, (tx) => contasDoMes(tx, req.user.tid, month))
   })
 
+  // ── O RELATÓRIO DO MÊS (v130, só o dono): o resumo das Contas do mês em PDF (para imprimir e arquivar) ou as
+  // folhas para o Excel (que o browser escreve). Sai da mesma conta do ecrã: ver lib/relatorio.ts.
+  //   ?month=AAAA-MM  &format=pdf|excel  &lists=0 (PDF sem as listas atrás)  &at=AAAA-MM-DDTHH:MM (o relógio de quem pede)
+  // O PDF vai em base64 dentro de JSON, como as fotografias, para servir o mesmo caminho autenticado da aplicação.
+  // O servidor não guarda cópia. No registo de acções fica só QUEM tirou o relatório de QUE mês — nunca valores.
+  app.get('/ledger/month/report', { preHandler: [guard('pricing:manage')] }, async (req: any, reply) => {
+    const q = req.query as any, tid = req.user.tid
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(q.month || '')) return reply.code(400).send({ error: 'Falta o mês do relatório.' })
+    const formato: 'pdf' | 'excel' | null = q.format === 'pdf' ? 'pdf' : q.format === 'excel' ? 'excel' : null
+    if (!formato) return reply.code(400).send({ error: 'Escolhe o formato do relatório: PDF ou Excel.' })
+    const month: string = q.month, listas = formato === 'excel' || q.lists !== '0'
+    // O dia e a hora de quem pede: aceita-se o relógio do aparelho se andar perto do do servidor (até um dia); senão, UTC.
+    const agora = Date.now()
+    const local = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(q.at || '') ? Date.parse(q.at + ':00Z') : NaN
+    const offMin = !isNaN(local) && Math.abs(local - agora) <= 26 * 3600e3 ? Math.round((local - agora) / 60000 / 15) * 15 : null
+    const relogio = new Date(agora + (offMin || 0) * 60000).toISOString()
+    const hoje = relogio.slice(0, 10)
+    const at = `${hoje.slice(8, 10)}/${hoje.slice(5, 7)}/${hoje.slice(0, 4)} às ${relogio.slice(11, 16)}${offMin == null ? ' (hora UTC)' : ''}`
+    if (month > hoje.slice(0, 7)) return reply.code(400).send({ error: 'Esse mês ainda não chegou.' })
+    const { t, c } = await withTenant(tid, async (tx) => {
+      const [t] = await tx`select name, nuit, address, phone, email, logo_url, brand_primary_color as brand from tenants where id = ${tid}`
+      const c = await contasDoMes(tx, tid, month)
+      await audit(tx, tid, req.user.sub, 'ledger.report', 'tenant', tid, { mes: month, formato, listas })
+      return { t, c }
+    })
+    const rel = relatorioDoMes(c, { workshop: { name: t?.name || 'Oficina', nuit: t?.nuit || null, address: t?.address || null, phone: t?.phone || null, email: t?.email || null },
+                                    by: String(req.user.name || 'o dono'), at, hoje, offMin: offMin || 0 })
+    if (formato === 'excel') return reply.send({ meta: rel.meta, notes: rel.notes, folhas: rel.folhas })
+    let logo: Buffer | null = null
+    if (t?.logo_url) {
+      try { const r = await fetch(t.logo_url, { signal: AbortSignal.timeout(4000) }); if (r.ok) logo = Buffer.from(await r.arrayBuffer()) } catch { /* sem logótipo, segue sem ele */ }
+    }
+    const { buf, pages } = await pdfDoRelatorio(rel, { logo, brand: t?.brand || null, lists: listas })
+    return reply.send({ filename: `${rel.meta.fileBase}.pdf`, mime: 'application/pdf', pages, base64: buf.toString('base64'), meta: rel.meta, notes: rel.notes })
+  })
+
   // ── O ANO (v121, só o dono): a saúde da oficina, mês a mês e acumulada ──
   // Cada mês sai da mesma conta das Contas do mês (para os números baterem sempre). Os meses
   // que ainda não chegaram vêm vazios. O que está por receber e por pagar é o de agora.
@@ -1432,7 +1486,8 @@ export async function ledgerRoutes(app: FastifyInstance) {
           antes: h ? { receita: hr, custos: hc, pessoal: hs, lucro: n2(hr - hc - hs) } : null,
           entrou: n2(R.entrou + hr), receita: n2(R.receita + hr), custosCarros: R.custosCarros, despesas: n2(R.despesasOficina - R.pessoal), custosAntes: hc,
           antesSalarios: n2(R.antesSalarios + hr - hc), pessoal: n2(R.pessoal + hs),
-          lucroLiquido: lucro, acumulado: acum })
+          lucroLiquido: lucro, acumulado: acum,
+          carros: R.carrosFacturados, facturadoCarros: R.facturadoCarrosSemIva, ticket: R.ticketMedio })
       }
       if (!agora) agora = await contasDoMes(tx, tid, esteMes, { semFolha: true })
       const com = months.filter(m => !m.futuro)
@@ -1448,7 +1503,8 @@ export async function ledgerRoutes(app: FastifyInstance) {
         totals: { entrou: soma('entrou'), receita, custosCarros: soma('custosCarros'), despesas: soma('despesas'), custosAntes: soma('custosAntes'),
                   antesSalarios: soma('antesSalarios'), pessoal: soma('pessoal'),
                   lucroLiquido: lucro, margem: receita > 0 ? Math.round(lucro / receita * 1000) / 10 : null, mesesComDados: com.filter(m => m.temDados).length,
-                  mesesAntes: com.filter(m => m.antes).length },
+                  mesesAntes: com.filter(m => m.antes).length,
+                  carros: soma('carros'), facturadoCarros: soma('facturadoCarros'), ticket: soma('carros') > 0 ? n2(soma('facturadoCarros') / soma('carros')) : null },
         pendentes: { aReceber: agora.aReceber.total, aPagar: agora.aPagar.total, pessoalDeve: n2(Number(deve)) } }
     })
   })

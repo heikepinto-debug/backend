@@ -34,7 +34,9 @@ function hexToRgb(hex: string): [number, number, number] {
 function tint(hex: string, amount: number): string {
   const [r, g, b] = hexToRgb(hex)
   const m = (c: number) => Math.round(c + (255 - c) * amount)
-  return `rgb(${m(r)},${m(g)},${m(b)})`
+  // (v130) Em hexadecimal: o pdfkit não lê «rgb(…)». Ignorava a cor, e a faixa de cada secção do relatório PPI saía
+  // com a cor do último texto escrito (cinzenta, preta…) em vez do tom claro da marca.
+  return '#' + [m(r), m(g), m(b)].map(v => v.toString(16).padStart(2, '0')).join('')
 }
 
 function buildPdf(data: any): Promise<Buffer> {
