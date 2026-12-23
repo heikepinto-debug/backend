@@ -9,6 +9,13 @@
 //   descontos      = no máximo um terço do que ganhou; o resto segue para o mês seguinte
 //   a pagar        = ganhou − descontos − adiantamentos      (ou o valor que o dono escrever)
 //
+// (v131, v132) COMISSÕES SÓ COM O QUE SOBRA DO MÊS — uma regra que cada oficina liga ou não (vem desligada):
+//   sobra          = o que a oficina fez no mês antes de pagar ao pessoal − o resto da folha − a reserva da oficina
+//   se a sobra chega para as comissões todas, pagam-se inteiras. Se não chega, a oficina escolhe:
+//     «não se paga nenhuma» (de origem; pedido do dono a 21 Dez 2026: «prefiro o corta tudo»)
+//     «paga-se o que houver»: o menor entre a comissão calculada e a sobra (nunca menos de zero)
+// O que se corta não passa para o mês seguinte. O salário e o que é pago à parte nunca mexem.
+//
 // Um dia dado pela oficina sai das horas previstas. Um dia em que a oficina fecha
 // não tem horas. Quem entra ou sai a meio do mês recebe o salário na proporção
 // das horas do seu período.
@@ -24,12 +31,17 @@ export const diaDaSemana = (d: string) => new Date(d + 'T00:00:00Z').getUTCDay()
 
 // ── Regras da oficina ───────────────────────────────────────
 export type DiaSemana = { in: string; out: string; hours: number } | null
-export type Regras = { week: Record<string, DiaSemana>; deficitTolerance: number }
+// bonusGate (v131): «comissões só com o que sobra do mês» — ligada ou não, e a reserva que a oficina guarda antes de as pagar.
+// mode (v132): o que acontece quando a sobra não chega para as comissões todas — 'all' = não se paga nenhuma (de origem);
+// 'upto' = paga-se o que houver.
+export type ModoComissoes = 'all' | 'upto'
+export type Regras = { week: Record<string, DiaSemana>; deficitTolerance: number; bonusGate: { on: boolean; reserve: number; mode: ModoComissoes } }
 const HORA = /^([01]\d|2[0-3]):[0-5]\d$/
 const DIA_UTIL: DiaSemana = { in: '08:00', out: '17:00', hours: 8 }
 export const REGRAS_BASE: Regras = {
   week: { '0': null, '1': DIA_UTIL, '2': DIA_UTIL, '3': DIA_UTIL, '4': DIA_UTIL, '5': DIA_UTIL, '6': { in: '08:00', out: '12:00', hours: 4 } },
   deficitTolerance: 10,
+  bonusGate: { on: false, reserve: 0, mode: 'all' },
 }
 // O que está guardado pode vir vazio ou incompleto: o que faltar fica como na base.
 export function lerRegras(raw: any): Regras {
@@ -40,7 +52,9 @@ export function lerRegras(raw: any): Regras {
       ? { in: HORA.test(d.in) ? d.in : '08:00', out: HORA.test(d.out) ? d.out : '17:00', hours: n2(Number(d.hours)) } : null
   }
   const tol = Number(raw?.deficitTolerance)
-  return { week, deficitTolerance: raw?.deficitTolerance != null && tol >= 0 && tol <= 100 ? tol : REGRAS_BASE.deficitTolerance }
+  const res = Number(raw?.bonusGate?.reserve)
+  return { week, deficitTolerance: raw?.deficitTolerance != null && tol >= 0 && tol <= 100 ? tol : REGRAS_BASE.deficitTolerance,
+           bonusGate: { on: raw?.bonusGate?.on === true, reserve: res > 0 && isFinite(res) ? n2(res) : 0, mode: raw?.bonusGate?.mode === 'upto' ? 'upto' : 'all' } }
 }
 
 // ── O que entra na conta ────────────────────────────────────
@@ -58,6 +72,8 @@ export type Contexto = {
   mes: string; regras: Regras; fechados: Set<string>
   // por departamento, das Contas do mês: a percentagem dele, o valor da comissão e a linha «antes dos salários»
   comissoes: Map<string, { nome: string; percent: number; valor: number; base: number }>
+  // (v131) com a regra «só com o que sobra do mês» e a sobra curta: quanto se paga da comissão de cada pessoa (ver repartirComissoes)
+  comissaoPaga?: Map<string, number>
 }
 // Horas de trabalho de um dia: as do dia da semana, ou nenhuma se a oficina fecha nesse dia.
 export const horasDoDia = (c: Pick<Contexto, 'regras' | 'fechados'>, d: string) => c.fechados.has(d) ? 0 : (c.regras.week[String(diaDaSemana(d))]?.hours || 0)
@@ -97,12 +113,18 @@ export function calcularPessoa(p: Pessoa, e: Entradas, c: Contexto) {
   const deficeValor = deficeAplica ? Math.min(n2(baseMes - faltasValor), n2(deficeHoras * valorHora)) : 0
   const ganhoBase = n2(Math.max(0, baseMes - faltasValor - deficeValor))
 
-  let comissao: null | { departmentId: string; departmentName: string; percent: number; share: number; base: number; valor: number } = null
+  // valor = o que se paga. calculada = o que a percentagem dava, e só vem quando a regra «só com o que sobra do mês»
+  // cortou alguma coisa: com a regra desligada (ou com sobra que chegue) a linha fica exactamente como sempre foi.
+  let comissao: null | { departmentId: string; departmentName: string; percent: number; share: number; base: number; valor: number; calculada?: number } = null
   if (p.commission_department_id) {
     const d = c.comissoes.get(p.commission_department_id)
     const share = Number(p.commission_share) || 100
-    if (d && d.percent > 0) comissao = { departmentId: p.commission_department_id, departmentName: d.nome, percent: d.percent, share, base: d.base, valor: n2(d.valor * share / 100) }
-    else avisos.push('O departamento da comissão não tem percentagem de comissão (Definições → Departamentos).')
+    if (d && d.percent > 0) {
+      const calculada = n2(d.valor * share / 100)
+      const paga = c.comissaoPaga?.get(p.id)
+      const valor = paga == null ? calculada : n2(Math.min(calculada, Math.max(0, paga)))
+      comissao = { departmentId: p.commission_department_id, departmentName: d.nome, percent: d.percent, share, base: d.base, valor, ...(valor < calculada ? { calculada } : {}) }
+    } else avisos.push('O departamento da comissão não tem percentagem de comissão (Definições → Departamentos).')
   }
 
   const extrasRecibo = p.extras.filter(x => x.on_payslip).map(x => ({ id: x.id, name: x.name, amount: n2(Number(x.amount)) }))
@@ -156,3 +178,33 @@ export function calcularPessoa(p: Pessoa, e: Entradas, c: Contexto) {
   }
 }
 export type LinhaFolha = ReturnType<typeof calcularPessoa>
+
+// ── (v131, v132) COMISSÕES SÓ COM O QUE SOBRA DO MÊS ────────
+// Recebe a folha calculada SEM corte (a primeira passagem: aí a comissão de cada pessoa é a calculada) e diz quanto se
+// paga da comissão de cada uma.
+//   antes   = o que a oficina fez no mês antes de pagar ao pessoal (a linha «antes dos salários» das Contas do mês)
+//   resto   = o que a folha custa sem as comissões: salários, fixos, bónus escritos à mão e o que é pago à parte,
+//             antes de descontos e adiantamentos (um adiantamento é dinheiro que já saiu, mas o custo é do mês)
+//   sobra   = antes − resto − reserva
+// Se a sobra chega para as comissões todas, pagam-se inteiras. Se não chega:
+//   modo 'all'  («não se paga nenhuma»): ninguém recebe comissão nesse mês;
+//   modo 'upto' («paga-se o que houver»): paga-se a sobra (nunca menos de zero), e cada pessoa recebe a mesma parte da
+//               sua, ao cêntimo (os cêntimos do arredondamento vão para quem ficou mais longe do seu valor).
+// Quem tem o valor escrito à mão pelo dono fica fora da regra: recebe o que o dono escreveu, e isso conta no resto da folha.
+export function repartirComissoes(people: LinhaFolha[], antes: number, reserva: number, modo: ModoComissoes = 'all') {
+  const naRegra = people.filter(p => p.overrideNet == null && (p.comissao?.valor || 0) > 0)
+  const cent = (v: number) => Math.round(v * 100)
+  const totalC = naRegra.reduce((a, p) => a + cent(p.comissao!.valor), 0)
+  const comissoes = totalC / 100
+  const resto = n2(people.reduce((a, p) => a + (p.overrideNet != null ? p.aPagar : p.bruto - (p.comissao?.valor || 0)) + p.aParte, 0))
+  const sobra = n2(antes - resto - Math.max(0, reserva))
+  const alvo = cent(sobra) >= totalC ? totalC : modo === 'upto' ? Math.max(0, cent(sobra)) : 0
+  const partes = naRegra.map(p => {
+    const c = cent(p.comissao!.valor), exacto = totalC > 0 ? c * alvo / totalC : 0, base = Math.min(c, Math.floor(exacto + 1e-9))
+    return { id: p.staffId, c, base, fracao: exacto - base }
+  })
+  let falta = alvo - partes.reduce((a, x) => a + x.base, 0)
+  for (const x of [...partes].sort((a, b) => b.fracao - a.fracao)) { if (falta <= 0) break; if (x.base < x.c) { x.base++; falta-- } }
+  const paga = partes.reduce((a, x) => a + x.base, 0) / 100
+  return { comissoes: n2(comissoes), resto, sobra, paga: n2(paga), cortado: n2(comissoes - paga), porPessoa: new Map(partes.map(x => [x.id, x.base / 100])) }
+}

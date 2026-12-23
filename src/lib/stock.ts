@@ -11,6 +11,11 @@ export const n3 = (v: any) => Math.round((Number(v) || 0) * 1000) / 1000
 // A referência de um artigo compara-se como as matrículas: só letras e números, em maiúsculas.
 export const normSku = (s: any) => String(s ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '')
 
+// As palavras de uma procura, prontas para um ILIKE: cada uma tem de aparecer no texto (até seis palavras).
+export function padroes(q: string): string[] {
+  return q.trim().split(/\s+/).filter(Boolean).slice(0, 6).map(p => '%' + p.replace(/[\\%_]/g, '\\$&') + '%')
+}
+
 // O que há de um artigo neste momento.
 export async function quantoHa(tx: any, tid: string, itemId: string): Promise<number> {
   const [r] = await tx`select coalesce(sum(qty), 0) as q from stock_moves where tenant_id = ${tid} and item_id = ${itemId}`

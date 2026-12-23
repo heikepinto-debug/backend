@@ -160,7 +160,8 @@ export function relatorioDoMes(c: any, x: { workshop: Relatorio['meta']['worksho
           : 'As despesas de toda a oficina ficam à parte, sem repartir.',
     ...deptos.flatMap((d: any) => [
       ...(d.passa?.valor > 0 ? [`${d.name} passa ${pctPt(d.passa.percent)} ${d.passa.base === 'revenue' ? 'da receita' : 'do lucro'} a ${d.passa.toName}: ${mt(d.passa.valor)} MT.`] : []),
-      ...(d.comissao ? [`Comissão de ${pctPt(d.comissao.percent)} · ${d.name}: ${mt(d.comissao.valor)} MT${(d.antes ?? d.lucro) > 0 ? ` (sobre ${mt(d.antes ?? d.lucro)} MT, antes dos salários)` : ' (sem lucro antes dos salários neste mês)'}.`] : []),
+      // (v131) com a regra «comissões só com o que sobra do mês», a que aqui vem é a calculada: a que se paga (inteira, parte ou nenhuma) está na folha
+      ...(d.comissao ? [`Comissão de ${pctPt(d.comissao.percent)} · ${d.name}: ${mt(d.comissao.valor)} MT${(d.antes ?? d.lucro) > 0 ? ` (sobre ${mt(d.antes ?? d.lucro)} MT, antes dos salários)` : ' (sem lucro antes dos salários neste mês)'}.${c.comissaoSoComSobra && d.comissao.valor > 0 ? ' É a comissão calculada: o que se paga depende do que sobra do mês (a conta está na folha de salários).' : ''}`] : []),
     ]),
     `«Antes dos salários» tem todos os custos menos os salários e os bónus. Valores pelo dinheiro que entrou e saiu no mês${semIvaTxt}.`,
   ]

@@ -503,7 +503,10 @@ export async function contasDoMes(tx: any, tid: string, month: string, opts: { s
   // Por departamento (sem IVA).
   const depts = await tx`select id, name, share_out_percent, share_out_to, share_out_base, commission_percent, overhead_share
                          from departments where tenant_id = ${tid} and active = true order by sort_order, name`
-  const [{ split }] = await tx`select split_overheads as split from tenants where id = ${tid}`
+  const [{ split, work_rules: regrasFolha }] = await tx`select split_overheads as split, work_rules from tenants where id = ${tid}`
+  // (v131) A oficina paga as comissões só com o que sobra do mês (Salários → Regras)? Então a comissão que aqui se mostra
+  // é a CALCULADA: a que se paga vê-se na folha. Quem mostra a comissão (o ecrã, o relatório) diz isso.
+  const comissaoSoComSobra = (() => { try { const r = typeof regrasFolha === 'string' ? JSON.parse(regrasFolha) : regrasFolha; return r?.bonusGate?.on === true } catch { return false } })()
   const vazio = { receita: 0, custos: 0, pessoal: 0 }
   const g0 = porDept.get('') || vazio
 
@@ -692,7 +695,7 @@ export async function contasDoMes(tx: any, tid: string, month: string, opts: { s
     // IVA do mês: só dos lançamentos com o visto «IVA incluído» que já contam.
     iva: { cobrado: n2(ivaCobrado), suportado: n2(ivaSuportado), saldo: n2(ivaCobrado - ivaSuportado),
            entregue: n2(ivaEntregue), lancamentos: comIvaN },
-    departamentos, geral, overheads,
+    departamentos, geral, overheads, comissaoSoComSobra,
     equipa: { n: equipaN, valor: n2(equipaV) },
     entries: doMes,
     porConfirmar: doMes.filter((r: any) => !r.validated).length,

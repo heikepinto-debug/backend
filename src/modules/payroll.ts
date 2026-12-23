@@ -14,12 +14,20 @@
 // os salários nas contas (ledger_entries com source = 'payroll'): já pagos,
 // por pagar, ou nada (quando o dono já os lançou à mão). Reabrir apaga esses
 // lançamentos e volta ao rascunho.
+//
+// (v131, v132) COMISSÕES SÓ COM O QUE SOBRA DO MÊS — pedido do dono a 21 Dez 2026: «se a saúde da empresa estiver mal,
+// ou quase no negativo, cortamos os bónus […] nesse mês, porque o bónus é somente enquanto houver dinheiro». A comissão
+// calcula-se sobre o departamento, que não vê a empresa toda: com a regra ligada (Regras; vem desligada), só se paga
+// se o que sobra do mês — depois do resto da folha e da reserva que o dono escrever — chegar para ela. Quando não
+// chega, não se paga nenhuma («prefiro o corta tudo», disse o dono no mesmo dia) ou, se a oficina assim escolher,
+// paga-se o que houver. A conta está em lib/folha.ts (repartirComissoes); a folha mostra-a linha a linha e guarda-a
+// quando fecha.
 // ============================================================
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { withTenant, audit, can, supabase, BUCKET } from '../lib/core.js'
 import { contasDoMes, donoConfirma, erroDeData, chaveNome } from './ledger.js'
-import { n2, diasDoMes, lerRegras, calcularPessoa, horasDoMes, SEM_ENTRADAS, type Pessoa, type Entradas, type Contexto } from '../lib/folha.js'
+import { n2, diasDoMes, lerRegras, calcularPessoa, repartirComissoes, horasDoMes, SEM_ENTRADAS, type Pessoa, type Entradas, type Contexto } from '../lib/folha.js'
 
 function guard(perm: string) {
   return async (req: any, reply: any) => {
@@ -55,21 +63,35 @@ async function pessoas(tx: any, tid: string): Promise<PessoaBD[]> {
     department_id: s.department ? s.department_id : null,      // de um departamento entretanto desligado: passa a ser de toda a oficina
     extras: ex.filter((x: any) => x.staff_id === s.id).map((x: any) => ({ id: x.id, name: x.name, amount: Number(x.amount), on_payslip: !!x.on_payslip, category_id: x.category_id })) }))
 }
-// A comissão de cada departamento num mês, como as Contas do mês a dão.
-async function comissoesDoMes(tx: any, tid: string, mes: string) {
+// O que a folha vai buscar às Contas do mês: a comissão de cada departamento e (v131) o que a oficina fez no mês
+// antes de pagar ao pessoal.
+async function contasParaFolha(tx: any, tid: string, mes: string) {
   const contas = await contasDoMes(tx, tid, mes, { semFolha: true })      // só o resultado: sem a previsão da folha (que precisa desta conta)
   const m = new Map<string, { nome: string; percent: number; valor: number; base: number }>()
   for (const d of (contas.departamentos || []) as any[]) {
     if (d.id && d.comissao) m.set(d.id, { nome: d.name, percent: Number(d.comissao.percent), valor: Number(d.comissao.valor), base: Number(d.antes ?? d.lucro ?? 0) })
   }
-  return m
+  // «Antes dos salários» para a regra das comissões: a linha das Contas do mês, sem o que lá está de pessoal em
+  // categorias que a oficina NÃO marcou como de pessoal — o que as folhas pagaram «à parte» numa categoria própria
+  // (um aluguer, por exemplo) e o que foi lançado nas categorias de salários e de bónus do sistema sem a marca.
+  // A folha conta-se inteira do outro lado da conta, no «resto da folha»: assim nada pesa duas vezes.
+  const [fp] = await tx`
+    select coalesce(sum(le.cost), 0) as v
+    from ledger_entries le left join ledger_categories c on c.id = le.category_id
+    where le.tenant_id = ${tid} and le.ignored = false and le.is_open = false and le.pending_review = false and le.cost > 0
+      and coalesce(c.staff_cost, false) = false and coalesce(c.counts_in_result, true) = true
+      and (le.source = 'payroll' or c.system_key in ('staff_salary', 'staff_bonus'))
+      and coalesce(le.settled_on, le.entry_date) >= ${mes + '-01'}::date and coalesce(le.settled_on, le.entry_date) < (${mes + '-01'}::date + interval '1 month')::date`
+  const ajuste = n2(Number(fp?.v || 0))
+  return { comissoes: m, antes: n2(Number((contas.results as any)?.antesSalarios || 0) + ajuste), ajuste, equipaPorConfirmar: Number((contas as any).equipa?.n || 0) }
 }
-async function contexto(tx: any, tid: string, mes: string): Promise<Contexto & { fechadosDoMes: { day: string; name: string | null }[]; semFeriados: boolean }> {
+async function contexto(tx: any, tid: string, mes: string): Promise<Contexto & { fechadosDoMes: { day: string; name: string | null }[]; semFeriados: boolean; antes: number; ajuste: number; equipaPorConfirmar: number }> {
   const [t] = await tx`select work_rules from tenants where id = ${tid}`
   const dias = diasDoMes(mes), ano = mes.slice(0, 4)
   const f = await tx`select day::text as day, name from closed_days where tenant_id = ${tid} and day >= ${dias[0]}::date and day <= ${dias[dias.length - 1]}::date order by day`
   const [{ n }] = await tx`select count(*)::int as n from closed_days where tenant_id = ${tid} and day >= ${ano + '-01-01'}::date and day <= ${ano + '-12-31'}::date`
-  return { mes, regras: lerRegras(json(t?.work_rules)), fechados: new Set(f.map((x: any) => x.day as string)), comissoes: await comissoesDoMes(tx, tid, mes),
+  const contas = await contasParaFolha(tx, tid, mes)
+  return { mes, regras: lerRegras(json(t?.work_rules)), fechados: new Set(f.map((x: any) => x.day as string)), comissoes: contas.comissoes, antes: contas.antes, ajuste: contas.ajuste, equipaPorConfirmar: contas.equipaPorConfirmar,
            fechadosDoMes: f.map((x: any) => ({ day: x.day, name: x.name })), semFeriados: n === 0 }
 }
 // A conta-corrente de cada pessoa: o que lhe foi entregue, o que as folhas fechadas já abateram e o que falta.
@@ -102,19 +124,38 @@ async function folhaRascunho(tx: any, tid: string, mes: string) {
   const dias = diasDoMes(mes), primeiro = dias[0], ultimo = dias[dias.length - 1]
   const naFolha = todas.filter(p => (p.active || porPessoa.has(p.id)) && (!p.started_on || p.started_on <= ultimo) && (!p.ended_on || p.ended_on >= primeiro))
   // entra na folha de um mês o que foi entregue até ao fim desse mês e ainda não está pago
-  const people = naFolha.map(p => {
+  const calcular = (c: Contexto) => naFolha.map(p => {
     const bruta = porPessoa.get(p.id), e0 = lerEntradas(bruta), escritos = (json(bruta?.advance_amounts) || {}) as Record<string, number>
     const conta = cc.filter((a: any) => a.staffId === p.id && a.givenOn <= ultimo && a.balance > 0).map((a: any) => ({ id: a.id, kind: a.kind, label: rotuloConta(a), saldo: a.balance,
       pedido: escritos[a.id] != null ? Number(escritos[a.id]) : (a.kind === 'loan' ? Math.min(a.installment ?? a.balance, a.balance) : a.balance) }))
     const e = { ...e0, conta }
-    return { ...calcularPessoa(p, e, ctx), department: p.department, entradas: { ...e0, advanceAmounts: escritos } }
+    return { ...calcularPessoa(p, e, c), department: p.department, entradas: { ...e0, advanceAmounts: escritos } }
   })
+  let people = calcular(ctx)
+  // (v131) Comissões só com o que sobra do mês. A primeira passagem (acima) dá as comissões calculadas e o resto da
+  // folha; se a sobra não chegar, a segunda refaz a conta de cada pessoa com o que se lhe paga (os descontos e os
+  // adiantamentos dependem do que ela ganha, por isso refaz-se tudo e não só a linha da comissão).
+  // (ajuste = quanto do «antes» vem de tirar pessoal lançado fora das categorias de pessoal: a folha di-lo, para o número bater com o das Contas do mês)
+  // modo = o que se faz quando a sobra não chega: 'all' não se paga nenhuma, 'upto' paga-se o que houver
+  let regra: null | { on: true; modo: 'all' | 'upto'; reserva: number; antes: number; ajuste: number; resto: number; sobra: number; comissoes: number; paga: number; cortado: number } = null
+  const gate = ctx.regras.bonusGate
+  if (gate.on) {
+    const r = repartirComissoes(people, ctx.antes, gate.reserve, gate.mode)
+    if (r.cortado > 0) {
+      people = calcular({ ...ctx, comissaoPaga: r.porPessoa })
+      // um bónus escrito à mão não é cortado pela regra (pode ser um acerto ou horas a mais): quem decide é o dono
+      for (const p of people) if (p.bonus.length && p.overrideNet == null) p.avisos.push(p.bonus.length === 1
+        ? 'O mês não chega para as comissões todas. O bónus desta pessoa foi escrito à mão e paga-se na mesma: vê se é para manter.'
+        : 'O mês não chega para as comissões todas. Os bónus desta pessoa foram escritos à mão e pagam-se na mesma: vê se são para manter.')
+    }
+    regra = { on: true, modo: gate.mode, reserva: gate.reserve, antes: ctx.antes, ajuste: ctx.ajuste, resto: r.resto, sobra: r.sobra, comissoes: r.comissoes, paga: r.paga, cortado: r.cortado }
+  }
   // as partes da comissão de um departamento não podem somar mais de 100%
   const avisos: string[] = []
   const partes = new Map<string, number>()
   for (const p of people) if (p.comissao) partes.set(p.comissao.departmentId, (partes.get(p.comissao.departmentId) || 0) + p.comissao.share)
   for (const [dep, soma] of partes) if (soma > 100.001) avisos.push(`As partes da comissão de ${ctx.comissoes.get(dep)?.nome || 'um departamento'} somam ${String(n2(soma)).replace('.', ',')}%: está a pagar-se mais do que a comissão. Acerta-as em Pessoas.`)
-  return { ctx, people, horasMes: horasDoMes(ctx), avisos }
+  return { ctx, people, horasMes: horasDoMes(ctx), avisos, regra }
 }
 const totais = (people: { aPagar: number; aParte: number }[]) => {
   const aPagar = n2(people.reduce((a, p) => a + p.aPagar, 0)), aParte = n2(people.reduce((a, p) => a + p.aParte, 0))
@@ -330,7 +371,8 @@ export async function payrollRoutes(app: FastifyInstance) {
     return withTenant(tid, async (tx) => {
       const [t] = await tx`select work_rules from tenants where id = ${tid}`
       const dias = await tx`select id, day::text as day, name from closed_days where tenant_id = ${tid} and day >= (date_trunc('year', now()) - interval '1 year')::date order by day`
-      return { rules: lerRegras(json(t?.work_rules)), custom: !!t?.work_rules, closedDays: dias }
+      const wr = json(t?.work_rules)
+      return { rules: lerRegras(wr), custom: !!(wr && (wr.week || wr.deficitTolerance != null)), closedDays: dias }
     })
   })
   app.put('/payroll/rules', { preHandler: [dono] }, async (req: any, reply) => {
@@ -347,9 +389,29 @@ export async function payrollRoutes(app: FastifyInstance) {
     if (!Object.values(r.week).some(Boolean)) return reply.code(400).send({ error: 'A oficina tem de trabalhar pelo menos um dia por semana.' })
     const tid = req.user.tid
     return withTenant(tid, async (tx) => {
-      await tx`update tenants set work_rules = ${JSON.stringify(r)}::text::jsonb where id = ${tid}`
+      // (v131) guardar o horário não mexe na opção das comissões, que tem a sua rota (uma aplicação antiga não a manda)
+      const [t] = await tx`select work_rules from tenants where id = ${tid}`
+      const novo = { ...r, bonusGate: lerRegras(json(t?.work_rules)).bonusGate }
+      await tx`update tenants set work_rules = ${JSON.stringify(novo)}::text::jsonb where id = ${tid}`
       await audit(tx, tid, req.user.sub, 'payroll.rules', 'tenant', tid, { tolerancia: r.deficitTolerance })
-      return reply.send({ ok: true, rules: lerRegras(r) })
+      return reply.send({ ok: true, rules: lerRegras(novo) })
+    })
+  })
+  // (v131) COMISSÕES SÓ COM O QUE SOBRA DO MÊS: ligar ou desligar, e a reserva que a oficina guarda antes de as pagar.
+  // (v132) e o que se faz quando a sobra não chega: mode 'all' = não se paga nenhuma; 'upto' = paga-se o que houver.
+  // Vale para as folhas por fechar; as fechadas ficam como fecharam. O que não vier fica como estava guardado.
+  app.put('/payroll/bonus-rule', { preHandler: [dono] }, async (req: any, reply) => {
+    const p = z.object({ on: z.boolean(), reserve: z.number().finite().min(0).max(1_000_000_000).optional(), mode: z.enum(['all', 'upto']).optional() }).safeParse(req.body)
+    if (!p.success) return reply.code(400).send({ error: 'Diz se a regra fica ligada, escreve a reserva (0 ou mais) e escolhe o que acontece quando não chega.' })
+    const tid = req.user.tid
+    return withTenant(tid, async (tx) => {
+      const [t] = await tx`select work_rules from tenants where id = ${tid}`
+      const wr = json(t?.work_rules) || {}
+      const antes = lerRegras(wr).bonusGate
+      const gate = { on: p.data.on, reserve: n2(p.data.reserve ?? antes.reserve), mode: p.data.mode ?? antes.mode }
+      await tx`update tenants set work_rules = ${JSON.stringify({ ...wr, bonusGate: gate })}::text::jsonb where id = ${tid}`
+      await audit(tx, tid, req.user.sub, 'payroll.bonus_rule', 'tenant', tid, { ligada: gate.on, modo: gate.mode })      // sem a reserva: é um número da empresa
+      return reply.send({ ok: true, rules: lerRegras({ ...wr, bonusGate: gate }) })
     })
   })
   app.post('/payroll/closed-days', { preHandler: [dono] }, async (req: any, reply) => {
@@ -394,27 +456,51 @@ export async function payrollRoutes(app: FastifyInstance) {
           where le.tenant_id = ${tid} and le.payroll_run_id = ${run.id} and le.ignored = false order by le.created_at, le.id`
         const soma = (aberto: boolean) => n2(lanc.filter((l: any) => !!l.is_open === aberto).reduce((a: number, l: any) => a + Number(l.cost), 0))
         // As contas do mês mexeram depois de a folha fechar? Então a comissão de agora já não é a que está na folha.
-        const agora = await comissoesDoMes(tx, tid, mes)
+        const agora = await contasParaFolha(tx, tid, mes)
         const mudou: { departmentName: string; naFolha: number; agora: number }[] = []
-        const vistos = new Set<string>()
-        for (const p of (snap.people || []) as any[]) {
-          const c = p.comissao
-          if (!c || vistos.has(c.departmentId)) continue
-          vistos.add(c.departmentId)
-          const inteira = c.share > 0 ? n2(c.valor * 100 / c.share) : c.valor      // a comissão do departamento, antes de repartida
-          const hoje = agora.get(c.departmentId)?.valor ?? 0
-          if (Math.abs(hoje - inteira) > 0.05) mudou.push({ departmentName: c.departmentName, naFolha: inteira, agora: n2(hoje) })
+        let sobraMudou: null | { naFolha: number; agora: number } = null
+        const rg = snap.regra
+        if (rg?.on) {
+          // (v131) A folha fechou com a regra «só com o que sobra do mês»: o que interessa é o que se PAGARIA hoje.
+          // As comissões calculam-se com as contas de agora; o resto da folha e a reserva são os de quando fechou
+          // (as pessoas e os salários podem ter mudado depois, e isso não é desta folha).
+          let calculadas = 0
+          for (const p of (snap.people || []) as any[]) {
+            const c = p.comissao
+            if (!c || p.overrideNet != null) continue
+            calculadas += n2((agora.comissoes.get(c.departmentId)?.valor ?? 0) * (Number(c.share) || 100) / 100)
+          }
+          const sobraHoje = n2(agora.antes - Number(rg.resto) - Number(rg.reserva))
+          calculadas = n2(calculadas)
+          // pelo modo com que a folha fechou
+          const pagaHoje = sobraHoje >= calculadas ? calculadas : rg.modo === 'upto' ? n2(Math.max(0, sobraHoje)) : 0
+          if (Math.abs(pagaHoje - Number(rg.paga)) > 0.05) sobraMudou = { naFolha: n2(Number(rg.paga)), agora: pagaHoje }
+        } else {
+          const vistos = new Set<string>()
+          for (const p of (snap.people || []) as any[]) {
+            const c = p.comissao
+            if (!c || vistos.has(c.departmentId)) continue
+            vistos.add(c.departmentId)
+            const inteira = c.share > 0 ? n2(c.valor * 100 / c.share) : c.valor      // a comissão do departamento, antes de repartida
+            const hoje = agora.comissoes.get(c.departmentId)?.valor ?? 0
+            if (Math.abs(hoje - inteira) > 0.05) mudou.push({ departmentName: c.departmentName, naFolha: inteira, agora: n2(hoje) })
+          }
         }
         return { month: mes, status: 'closed', ...snap,
           closed: { at: run.closed_at, by: run.closed_by_name, paidOn: run.paid_on, method: run.payment_method, mode: snap.mode || (run.paid_on ? 'paid' : 'open') },
           entries: lanc.map((l: any) => ({ id: l.id, staffId: l.staff_id, valor: Number(l.cost), open: !!l.is_open, date: l.acct_date, method: l.payment_method,
             category: l.category_name, description: l.description, inStatement: !!l.statement_line_id })),
-          pago: soma(false), porPagar: soma(true), mudou }
+          pago: soma(false), porPagar: soma(true), mudou, sobraMudou }
       }
-      const { ctx, people, horasMes, avisos } = await folhaRascunho(tx, tid, mes)
+      const { ctx, people, horasMes, avisos, regra } = await folhaRascunho(tx, tid, mes)
       const esteMes = hojeIso().slice(0, 7)
       if (people.length && ctx.semFeriados) avisos.push(`Ainda não há feriados de ${mes.slice(0, 4)} na lista dos dias fechados. Junta-os em Regras, para as horas previstas saírem certas.`)
-      if (people.some(p => p.comissao) && mes === esteMes) avisos.push('O mês ainda está a correr: a comissão vai mudando com o que entrar e sair até ao fim do mês.')
+      if (regra && regra.comissoes > 0 && ctx.equipaPorConfirmar > 0) avisos.push(ctx.equipaPorConfirmar === 1
+        ? `Há 1 lançamento da equipa por confirmar em ${mesMin(mes)}. Enquanto não o confirmares, não entra na conta do que sobra para comissões.`
+        : `Há ${ctx.equipaPorConfirmar} lançamentos da equipa por confirmar em ${mesMin(mes)}. Enquanto não os confirmares, não entram na conta do que sobra para comissões.`)
+      if (people.some(p => p.comissao) && mes === esteMes) avisos.push(regra
+        ? 'O mês ainda está a correr: a comissão, e o que sobra para a pagar, vão mudando com o que entrar e sair até ao fim do mês.'
+        : 'O mês ainda está a correr: a comissão vai mudando com o que entrar e sair até ao fim do mês.')
       // Para não lançar a dobrar: o que já foi lançado à mão em salários e bónus desde o princípio do mês,
       // e os custos fixos de todos os meses que são de salários.
       const dias = diasDoMes(mes)
@@ -427,7 +513,7 @@ export async function payrollRoutes(app: FastifyInstance) {
       const fixos = await tx`
         select f.id, f.name, f.amount from fixed_costs f join ledger_categories c on c.id = f.category_id
         where f.tenant_id = ${tid} and f.active = true and coalesce(c.staff_cost, false) = true order by f.sort_order, f.name`
-      return { month: mes, status: 'draft', closed: null, horasMes, tolerancia: ctx.regras.deficitTolerance, fechados: ctx.fechadosDoMes, people, totals: totais(people), avisos,
+      return { month: mes, status: 'draft', closed: null, horasMes, tolerancia: ctx.regras.deficitTolerance, fechados: ctx.fechadosDoMes, people, totals: totais(people), avisos, regra,
         manuais: { n: man.n, valor: n2(Number(man.valor)), desde: dias[0] },
         fixosDePessoal: fixos.map((f: any) => ({ id: f.id, name: f.name, amount: Number(f.amount) })) }
     })
@@ -496,7 +582,7 @@ export async function payrollRoutes(app: FastifyInstance) {
     return withTenant(tid, async (tx) => {
       const [ja] = await tx`select 1 from payroll_runs where tenant_id = ${tid} and month = ${mes}`
       if (ja) return reply.code(409).send({ error: `A folha de ${mesMin(mes)} já está fechada.` })
-      const { ctx, people, horasMes } = await folhaRascunho(tx, tid, mes)
+      const { ctx, people, horasMes, regra } = await folhaRascunho(tx, tid, mes)
       const comValor = people.filter(p => p.aPagar > 0 || p.aParte > 0 || p.contaAbatido > 0)
       if (!comValor.length) return reply.code(400).send({ error: 'Não há nada a pagar nesta folha. Escreve primeiro os salários em Pessoas.' })
       // as categorias dos salários e dos bónus: pela chave; senão, as que a oficina marcou como de pessoal
@@ -507,7 +593,7 @@ export async function payrollRoutes(app: FastifyInstance) {
       if (d.mode !== 'none' && !catSal) return reply.code(409).send({ error: 'Não encontro a categoria dos salários. Em Definições, marca qual é a categoria de «Salários e bónus».' })
       const depsOn = new Set((await tx`select id from departments where tenant_id = ${tid} and active = true`).map((x: any) => x.id as string))
       const conf = pago && await donoConfirma(tx, tid)
-      const snapshot = { mode: d.mode, horasMes, tolerancia: ctx.regras.deficitTolerance, fechados: ctx.fechadosDoMes, people, totals: totais(people), avisos: [] as string[] }
+      const snapshot = { mode: d.mode, horasMes, tolerancia: ctx.regras.deficitTolerance, fechados: ctx.fechadosDoMes, people, totals: totais(people), avisos: [] as string[], regra }
       const [run] = await tx`
         insert into payroll_runs (tenant_id, month, closed_by, paid_on, payment_method, snapshot)
         values (${tid}, ${mes}, ${req.user.sub}, ${pago ? d.date! : null}, ${pago ? d.method! : null}, ${JSON.stringify(snapshot)}::text::jsonb) returning id`

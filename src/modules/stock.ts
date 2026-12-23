@@ -21,9 +21,10 @@ import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import { withTenant, audit, can, supabase } from '../lib/core.js'
-import { n2, n3, normSku, quantoHa, carroFechadoParaPecas, stockPorVer } from '../lib/stock.js'
+import { n2, n3, normSku, quantoHa, carroFechadoParaPecas, stockPorVer, padroes } from '../lib/stock.js'
 import { pagamentoDoCarro } from './os.js'
 import { SHOP_BUCKET, FOTOS_POR_ARTIGO, urlPublico, garantirEspacoDaLoja, fotosDosArtigos, apagarFicheirosDeFotos, referenciasDoFicheiro } from '../lib/loja.js'
+import { seHouverEncomendas } from '../lib/encomendas.js'
 
 function guard(perm: string) {
   return async (req: any, reply: any) => {
@@ -37,7 +38,8 @@ const quantidade = z.number().positive().max(9_999_999)
 const txt = (max: number) => z.string().trim().max(max).nullable().optional()
 const limpo = (v: any) => { const s = v == null ? '' : String(v).trim(); return s === '' ? null : s }
 const numOuNull = (v: any) => (v == null ? null : Number(v))
-const KIND_LABEL: Record<string, string> = { in: 'Chegou mercadoria', out_car: 'Saiu para um carro', return_car: 'Voltou de um carro', count: 'Contagem' }
+const KIND_LABEL: Record<string, string> = { in: 'Chegou mercadoria', out_car: 'Saiu para um carro', return_car: 'Voltou de um carro', count: 'Contagem',
+  out_shop: 'Vendida na loja online', return_shop: 'Voltou da loja online' }
 
 // Um artigo como sai para o ecrã. O custo só vai para o dono.
 function artigo(r: any, dono: boolean) {
@@ -50,9 +52,7 @@ function artigo(r: any, dono: boolean) {
 }
 // Cada palavra da procura tem de aparecer na referência (como escrita ou só letras e números), no nome, na marca ou na categoria.
 // Sem olhar a acentos nem a maiúsculas: «oleo» encontra «Óleo» e «travao» encontra «travão», como na procura dos carros.
-function padroes(q: string): string[] {
-  return q.trim().split(/\s+/).filter(Boolean).slice(0, 6).map(p => '%' + p.replace(/[\\%_]/g, '\\$&') + '%')
-}
+// (padroes() vive em lib/stock.ts: a API da loja procura da mesma maneira.)
 
 // As categorias que a oficina já usou, para o formulário as sugerir (e não nascerem «Filtros» e «filtros»).
 async function categoriasUsadas(tx: any, tid: string): Promise<string[]> {
@@ -106,6 +106,15 @@ export async function stockRoutes(app: FastifyInstance) {
         where i.tenant_id = ${tid}`
       const summary: any = { items: s?.n || 0, negatives: s?.negativos || 0, shop: s?.na_loja || 0 }
       if (dono) { summary.value = n2(s?.valor); summary.noCost = s?.sem_custo || 0; summary.noPrice = s?.sem_preco || 0; summary.parts = (await stockPorVer(tx, tid)).pecas }
+      // (v133) as encomendas da loja online que estão em aberto, para quem trata delas (as de teste não contam)
+      if (can(req.user.perms, 'stock:use')) {
+        const [e] = await seHouverEncomendas(tx, (sp) => sp`
+          select count(*) filter (where status = 'to_ship')::int as preparar, count(*) filter (where status = 'ready')::int as prontas,
+                 count(*) filter (where status = 'shipped')::int as caminho, count(*) filter (where status = 'returning')::int as voltar,
+                 (select count(*)::int from shop_orders where tenant_id = ${tid}) as todas
+          from shop_orders where tenant_id = ${tid} and is_test = false`, [] as any[])
+        if (e) summary.orders = { toShip: e.preparar, ready: e.prontas, shipped: e.caminho, returning: e.voltar, any: e.todas > 0 }
+      }
       return { ...base, summary }
     })
   })
@@ -135,8 +144,16 @@ export async function stockRoutes(app: FastifyInstance) {
         where i.tenant_id = ${tid} and i.stock_item_id = ${r.id} and jo.status not in ('delivered', 'cancelled')
         group by jo.id, jo.number, v.plate order by jo.number`
       const [t] = await tx`select vat_rate from tenants where id = ${tid}`
+      // (v133) o que está vendido na loja online e ainda não saiu da oficina: já não conta na quantidade (saiu do stock
+      // ao ser encomendado), mas ainda está na prateleira — quem conta o stock tem de saber que não é para contar.
+      const porSair: any[] = await seHouverEncomendas(tx, (sp) => sp`
+        select o.id, o.reference, o.status, sum(l.qty) as qty
+        from shop_order_lines l join shop_orders o on o.id = l.order_id
+        where l.tenant_id = ${tid} and l.item_id = ${r.id} and o.is_test = false and o.status in ('to_ship', 'ready')
+        group by o.id, o.reference, o.status, o.created_at order by o.created_at`, [] as any[])
       return {
         item: artigo(r, dono), vatRate: Number(t?.vat_rate || 0), canManage: can(req.user.perms, 'stock:manage'), canCost: dono,
+        shopOrders: porSair.map((o: any) => ({ id: o.id, reference: o.reference, status: o.status, qty: n3(o.qty) })),
         photos: (await fotosDosArtigos(tx, tid, [r.id])).get(r.id) || [], maxPhotos: FOTOS_POR_ARTIGO,
         ...(can(req.user.perms, 'stock:manage') ? { categories: await categoriasUsadas(tx, tid) } : {}),
         moves: moves.map((m: any) => ({ id: m.id, kind: m.kind, label: KIND_LABEL[m.kind] || m.kind, qty: n3(m.qty), note: m.note, at: m.created_at, by: m.by_name,
@@ -239,6 +256,8 @@ export async function stockRoutes(app: FastifyInstance) {
       const [{ n }] = await tx`select (select count(*) from stock_moves where tenant_id = ${tid} and item_id = ${r.id})
                                     + (select count(*) from job_service_items where tenant_id = ${tid} and stock_item_id = ${r.id}) as n`
       if (Number(n) > 0) return reply.code(409).send({ error: 'Este artigo já tem movimentos: fica na história. Em vez de o apagar, desactiva-o.' })
+      const [enc] = await seHouverEncomendas(tx, (sp) => sp`select count(*)::int as n from shop_order_lines where tenant_id = ${tid} and item_id = ${r.id}`, [] as any[])
+      if (enc?.n) return reply.code(409).send({ error: 'Este artigo está em encomendas da loja online: fica na história. Em vez de o apagar, desactiva-o.' })
       fotos = await tx`select path, thumb_path from stock_item_photos where tenant_id = ${tid} and item_id = ${r.id}`
       await tx`delete from stock_items where id = ${r.id} and tenant_id = ${tid}`
       await audit(tx, tid, req.user.sub, 'stock.item_delete', 'stock_item', r.id, { sku: r.sku, nome: r.name })

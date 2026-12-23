@@ -12,6 +12,7 @@ import { pagamentoDoCarro } from './os.js'
 import { expirarMarcacoes } from '../lib/marcacoes.js'
 import { stockPorVer } from '../lib/stock.js'
 import { seHouverIdas } from './handover.js'
+import { seHouverEncomendas, DIAS_PARADA } from '../lib/encomendas.js'
 
 export async function todayRoutes(app: FastifyInstance) {
   app.get('/today', async (req: any, reply) => {
@@ -93,6 +94,19 @@ export async function todayRoutes(app: FastifyInstance) {
       if (dono) {
         const sv = await stockPorVer(tx, tid)
         if (sv.negativos + sv.pecas > 0) needs.push({ key: 'stock', count: sv.negativos + sv.pecas, cars: [], negatives: sv.negativos, parts: sv.pecas })
+      }
+
+      // (v133) Encomendas da loja online — quem trata do stock: as que estão por preparar, as peças que vêm de volta
+      // (a entrega falhou) e as que estão prontas há uma semana ou mais sem ninguém as vir buscar.
+      // «late» conta as que estão por sair da oficina há esse tempo. As de teste não contam.
+      if (can(perms, 'stock:use')) {
+        const [e] = await seHouverEncomendas(tx, (sp) => sp`
+          select count(*) filter (where status in ('to_ship', 'returning') or created_at <= now() - make_interval(days => ${DIAS_PARADA}))::int as tratar,
+                 count(*) filter (where status = 'to_ship')::int as preparar,
+                 count(*) filter (where status = 'returning')::int as voltar,
+                 count(*) filter (where status in ('to_ship', 'ready') and created_at <= now() - make_interval(days => ${DIAS_PARADA}))::int as paradas
+          from shop_orders where tenant_id = ${tid} and is_test = false and status in ('to_ship', 'ready', 'returning')`, [] as any[])
+        if (e?.tratar) needs.push({ key: 'shop_orders', count: e.tratar, cars: [], toShip: e.preparar, returning: e.voltar, late: e.paradas, staleDays: DIAS_PARADA })
       }
 
       // (v129) Carros que estão num fornecedor — quem gere os carros: para nenhum ficar esquecido lá fora.
