@@ -13,7 +13,8 @@
 // ============================================================
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
-import { withTenant, audit, can, sql, bcrypt, forgetSession } from '../lib/core.js'
+import { withTenant, audit, can, sql, bcrypt, forgetSession, supabase, temM0106, temM0107 } from '../lib/core.js'
+import { SHOP_BUCKET, garantirEspacoDaLoja, urlPublico } from '../lib/loja.js'
 
 function guard(perm: string) {
   return async (req: any, reply: any) => {
@@ -138,9 +139,14 @@ export async function settingsRoutes(app: FastifyInstance) {
   // ── DEFINIÇÕES DA OFICINA ───────────────────────────────────
   app.get('/settings/workshop', { preHandler: [guard('config:manage')] }, async (req: any) => {
     return withTenant(req.user.tid, async (tx) => {
-      const [t] = await tx`select name, nuit, phone, email, address, brand_primary_color, diag_authorization_on, allow_third_party_signer, stale_days, scan_required, pay_before_delivery, booking_expiry_days, quote_vat_default, labor_rate, quote_reminders, vat_rate, ppi_require_states, ppi_evidence,
+      const [t] = await tx`select name, nuit, phone, email, address, logo_url, brand_primary_color, diag_authorization_on, allow_third_party_signer, stale_days, scan_required, pay_before_delivery, booking_expiry_days, quote_vat_default, labor_rate, quote_reminders, vat_rate, ppi_require_states, ppi_evidence,
                                   warranty_labor_days, warranty_labor_km, warranty_parts_months
                            from tenants where id = ${req.user.tid}`
+      // (v135) a página do cliente de cada carro: ligada ou desligada. Só existe depois da migration 0107.
+      if (t && await temM0107()) {
+        const [x] = await tx`select customer_page_on from tenants where id = ${req.user.tid}`
+        t.customer_page_on = x?.customer_page_on !== false
+      }
       return { workshop: t }
     })
   })
@@ -161,6 +167,7 @@ export async function settingsRoutes(app: FastifyInstance) {
       warrantyLaborDays: z.number().int().min(0).max(3650).nullable().optional(),
       warrantyLaborKm: z.number().int().min(0).max(1_000_000).nullable().optional(),
       warrantyPartsMonths: z.number().int().min(0).max(240).nullable().optional(),
+      customerPageOn: z.boolean().optional(),      // a página do cliente de cada carro (v135). Sem o campo, fica como está.
     }).safeParse(req.body)
     if (!p.success) return reply.code(400).send({ error: 'Confirma o nome da oficina, a cor e os prazos de garantia.' })
     const d = p.data
@@ -185,7 +192,16 @@ export async function settingsRoutes(app: FastifyInstance) {
                quote_reminders = coalesce(${d.quoteReminders ?? null}, quote_reminders),
                warranty_labor_days = ${gDias}, warranty_labor_km = ${gKm}, warranty_parts_months = ${gMeses}
                where id = ${req.user.tid}`
-      await audit(tx, req.user.tid, req.user.sub, 'settings.workshop', 'tenant', req.user.tid, { nome: d.name, cor: d.brandColor })
+      let paginaMudou: boolean | null = null
+      if (d.customerPageOn !== undefined && await temM0107()) {
+        const [antes] = await tx`select customer_page_on from tenants where id = ${req.user.tid}`
+        if (antes && antes.customer_page_on !== d.customerPageOn) {
+          await tx`update tenants set customer_page_on = ${d.customerPageOn} where id = ${req.user.tid}`
+          paginaMudou = d.customerPageOn
+        }
+      }
+      await audit(tx, req.user.tid, req.user.sub, 'settings.workshop', 'tenant', req.user.tid,
+        { nome: d.name, cor: d.brandColor, ...(paginaMudou === null ? {} : { paginaDoCliente: paginaMudou }) })
       return reply.send({ ok: true })
     })
   })
@@ -195,16 +211,25 @@ export async function settingsRoutes(app: FastifyInstance) {
   // e só passa a valer quando é ACTIVADA — a partir daí os clientes novos
   // assinam essa. Uma versão que já esteve em vigor nunca mais muda: é o que
   // os clientes assinaram, e é o que sai no PDF da entrada deles.
-  const TERM_KINDS: Record<string, string> = { geral: 'Termos gerais', non_runner: 'Veículo que entra sem funcionar' }
+  // (v134) «servico_especial»: o aviso que o cliente aceita na assinatura quando o carro vem para um serviço marcado
+  // com «pede o aviso de serviço especial» (uma reprogramação, por exemplo). Sem texto próprio, a aplicação mostra o de reserva.
+  const TERM_KINDS: Record<string, string> = { geral: 'Termos gerais', non_runner: 'Veículo que entra sem funcionar', servico_especial: 'Aviso de serviço especial' }
   const termoBody = z.object({
     version: z.string().trim().regex(/^\d{1,3}(\.\d{1,3}){0,2}$/, 'versão'),
     content: z.string().trim().min(40).max(30000),
+    // (v134) Parqueamento, só nos termos gerais: valor por dia e dias de tolerância. Os dois, ou nenhum (a oficina não
+    // cobra parqueamento e o visto não aparece na assinatura). Sem estes campos no pedido, fica como estava.
+    parkingFee: z.number().min(0).max(1_000_000).nullable().optional(),
+    parkingGraceDays: z.number().int().min(0).max(365).nullable().optional(),
   })
+  const PARQUE_AOS_PARES = 'Para o parqueamento, escreve o valor por dia e os dias de tolerância, ou deixa os dois em branco.'
+  // A primeira linha do modelo com que a oficina nasce. Enquanto lá estiver, o texto não vai para vigor.
+  const LINHA_DE_MODELO = /\[MODELO\b/
 
   app.get('/settings/terms', { preHandler: [guard('config:manage')] }, async (req: any) => {
     return withTenant(req.user.tid, async (tx) => {
       const rows = await tx`
-        select tv.id, tv.kind, tv.version, tv.content, tv.active, tv.activated_at, tv.created_at,
+        select tv.id, tv.kind, tv.version, tv.content, tv.active, tv.activated_at, tv.created_at, tv.parking_fee, tv.parking_grace_days,
                case when tv.activated_at is null then 0
                     when tv.kind = 'geral' then (select count(*)::int from job_orders jo where jo.tenant_id = tv.tenant_id and jo.terms_version = tv.version)
                     when tv.kind = 'non_runner' then (select count(*)::int from job_orders jo where jo.tenant_id = tv.tenant_id and jo.non_runner_terms_version = tv.version)
@@ -231,6 +256,9 @@ export async function settingsRoutes(app: FastifyInstance) {
     if (!p.success) return reply.code(400).send({ error: 'Escreve o número da versão (ex.: 1.2) e o texto dos termos.' })
     const d = p.data
     if (!TERM_KINDS[d.kind]) return reply.code(400).send({ error: 'Tipo de termos desconhecido.' })
+    const comParque = d.kind === 'geral' && (d.parkingFee !== undefined || d.parkingGraceDays !== undefined)
+    if (comParque && (d.parkingFee == null) !== (d.parkingGraceDays == null)) return reply.code(400).send({ error: PARQUE_AOS_PARES })
+    const novo = await temM0106()      // sem a migration 0106 as colunas do parqueamento ainda não aceitam ficar vazias
     return withTenant(req.user.tid, async (tx) => {
       const [dup] = await tx`select 1 from terms_versions where tenant_id = ${req.user.tid} and kind = ${d.kind} and version = ${d.version}`
       if (dup) return reply.code(409).send({ error: `Já existe uma versão ${d.version}. Dá outro número à versão nova.` })
@@ -242,7 +270,9 @@ export async function settingsRoutes(app: FastifyInstance) {
       const [t] = await tx`
         insert into terms_versions (tenant_id, kind, version, content, parking_fee, parking_grace_days, quote_approval_days, pickup_days,
           advance_threshold, advance_percent, active, activated_at)
-        values (${req.user.tid}, ${d.kind}, ${d.version}, ${d.content}, ${a?.parking_fee ?? 1000}, ${a?.parking_grace_days ?? 7},
+        values (${req.user.tid}, ${d.kind}, ${d.version}, ${d.content},
+          ${comParque ? (d.parkingFee ?? (novo ? null : 1000)) : (a ? a.parking_fee : (novo ? null : 1000))},
+          ${comParque ? (d.parkingGraceDays ?? (novo ? null : 7)) : (a ? a.parking_grace_days : (novo ? null : 7))},
           ${a?.quote_approval_days ?? 7}, ${a?.pickup_days ?? 7}, ${a?.advance_threshold ?? 100000}, ${a?.advance_percent ?? 50}, false, null)
         returning id`
       await audit(tx, req.user.tid, req.user.sub, 'terms.draft_create', 'terms_version', t.id, { kind: d.kind, version: d.version })
@@ -255,6 +285,9 @@ export async function settingsRoutes(app: FastifyInstance) {
     const p = termoBody.safeParse(req.body)
     if (!p.success) return reply.code(400).send({ error: 'Escreve o número da versão (ex.: 1.2) e o texto dos termos.' })
     const d = p.data
+    // os dois valores do parqueamento, ou nenhum (vê-se antes de mexer em seja o que for)
+    if ((d.parkingFee !== undefined || d.parkingGraceDays !== undefined) && (d.parkingFee == null) !== (d.parkingGraceDays == null))
+      return reply.code(400).send({ error: PARQUE_AOS_PARES })
     return withTenant(req.user.tid, async (tx) => {
       const [t] = await tx`select id, kind, version, activated_at from terms_versions where id = ${req.params.id} and tenant_id = ${req.user.tid}`
       if (!t) return reply.code(404).send({ error: 'Versão não encontrada' })
@@ -264,6 +297,10 @@ export async function settingsRoutes(app: FastifyInstance) {
         if (dup) return reply.code(409).send({ error: `Já existe uma versão ${d.version}. Dá outro número a esta.` })
       }
       await tx`update terms_versions set version = ${d.version}, content = ${d.content} where id = ${t.id} and tenant_id = ${req.user.tid}`
+      if (t.kind === 'geral' && (d.parkingFee !== undefined || d.parkingGraceDays !== undefined)) {
+        if (d.parkingFee != null || (await temM0106()))
+          await tx`update terms_versions set parking_fee = ${d.parkingFee ?? null}, parking_grace_days = ${d.parkingGraceDays ?? null} where id = ${t.id} and tenant_id = ${req.user.tid}`
+      }
       await audit(tx, req.user.tid, req.user.sub, 'terms.draft_update', 'terms_version', t.id, { kind: t.kind, version: d.version })
       return reply.send({ ok: true })
     })
@@ -272,9 +309,11 @@ export async function settingsRoutes(app: FastifyInstance) {
   // Activar: a partir de agora, é esta versão que os clientes assinam.
   app.post('/settings/terms/:id/activate', { preHandler: [guard('config:manage')] }, async (req: any, reply) => {
     return withTenant(req.user.tid, async (tx) => {
-      const [t] = await tx`select id, kind, version, activated_at from terms_versions where id = ${req.params.id} and tenant_id = ${req.user.tid}`
+      const [t] = await tx`select id, kind, version, activated_at, content from terms_versions where id = ${req.params.id} and tenant_id = ${req.user.tid}`
       if (!t) return reply.code(404).send({ error: 'Versão não encontrada' })
       if (t.activated_at) return reply.code(409).send({ error: 'Esta versão já foi activada.' })
+      // (v134) O modelo com que a oficina nasce não vai para vigor sem ser revisto: é o que os clientes vão assinar.
+      if (LINHA_DE_MODELO.test(String(t.content || ''))) return reply.code(409).send({ error: 'Este texto ainda tem a linha «[MODELO …]» no início. Revê o texto, apaga essa linha, guarda, e só depois o ponhas em vigor.' })
       await tx`update terms_versions set active = false where tenant_id = ${req.user.tid} and kind = ${t.kind} and id <> ${t.id}`
       await tx`update terms_versions set active = true, activated_at = now() where id = ${t.id} and tenant_id = ${req.user.tid}`
       await audit(tx, req.user.tid, req.user.sub, 'terms.activate', 'terms_version', t.id, { kind: t.kind, version: t.version })
@@ -290,6 +329,108 @@ export async function settingsRoutes(app: FastifyInstance) {
       if (t.activated_at) return reply.code(409).send({ error: 'Só se apagam rascunhos. Esta versão já esteve em vigor.' })
       await tx`delete from terms_versions where id = ${t.id} and tenant_id = ${req.user.tid}`
       await audit(tx, req.user.tid, req.user.sub, 'terms.draft_delete', 'terms_version', t.id, { kind: t.kind, version: t.version })
+      return reply.send({ ok: true })
+    })
+  })
+
+  // ── LOGÓTIPO DA OFICINA (v134) ──────────────────────────────
+  // Aparece no menu, nos PDF e no relatório público da inspeção. É público por natureza, por isso vive no espaço
+  // público (o das fotografias dos artigos da loja), numa pasta própria; nunca no espaço das fotografias dos carros,
+  // que é privado. Chega já reduzido pela aplicação, em PNG (com fundo transparente) ou em JPEG.
+  const ePng = (b: Buffer) => b.length > 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+  const eJpg = (b: Buffer) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff
+  // O ficheiro de um logótipo guardado por aqui (um logótipo posto à mão noutro sítio não é nosso: não se apaga).
+  const ficheiroDoLogo = (url: string | null | undefined, tid: string): string | null => {
+    const marca = `/${SHOP_BUCKET}/logos/${tid}/`
+    const i = String(url || '').indexOf(marca)
+    return i < 0 ? null : decodeURIComponent(String(url).slice(i + SHOP_BUCKET.length + 2).split('?')[0])
+  }
+  app.post('/settings/logo', { bodyLimit: 2 * 1024 * 1024, preHandler: [guard('config:manage')] }, async (req: any, reply) => {
+    const b = z.object({ imageBase64: z.string().min(100).max(1_400_000) }).safeParse(req.body)
+    if (!b.success) return reply.code(400).send({ error: 'Imagem em falta ou grande demais (até 1 MB).' })
+    const img = Buffer.from(b.data.imageBase64, 'base64')
+    const png = ePng(img)
+    if (!png && !eJpg(img)) return reply.code(400).send({ error: 'O logótipo tem de ser uma imagem PNG ou JPEG.' })
+    const falta = await garantirEspacoDaLoja()
+    if (falta) return reply.code(503).send({ error: 'Não foi possível preparar o espaço onde se guarda o logótipo. Tenta outra vez daqui a pouco.' })
+    const tid = req.user.tid
+    const path = `logos/${tid}/logo-${Date.now()}.${png ? 'png' : 'jpg'}`
+    const up = await supabase.storage.from(SHOP_BUCKET).upload(path, img, { contentType: png ? 'image/png' : 'image/jpeg', cacheControl: '31536000' })
+    if (up.error) return reply.code(500).send({ error: 'Não foi possível guardar o logótipo. Tenta outra vez.' })
+    const url = urlPublico(path) as string
+    const antigo = await withTenant(tid, async (tx) => {
+      const [t] = await tx`select logo_url from tenants where id = ${tid}`
+      await tx`update tenants set logo_url = ${url} where id = ${tid}`
+      await audit(tx, tid, req.user.sub, 'settings.logo', 'tenant', tid, { posto: true })
+      return t?.logo_url as string | null
+    })
+    const velho = ficheiroDoLogo(antigo, tid)
+    if (velho && velho !== path) { try { await supabase.storage.from(SHOP_BUCKET).remove([velho]) } catch { /* fica órfão, não estraga nada */ } }
+    return reply.code(201).send({ ok: true, logoUrl: url })
+  })
+  app.delete('/settings/logo', { preHandler: [guard('config:manage')] }, async (req: any, reply) => {
+    const tid = req.user.tid
+    const antigo = await withTenant(tid, async (tx) => {
+      const [t] = await tx`select logo_url from tenants where id = ${tid}`
+      await tx`update tenants set logo_url = null where id = ${tid}`
+      await audit(tx, tid, req.user.sub, 'settings.logo', 'tenant', tid, { posto: false })
+      return t?.logo_url as string | null
+    })
+    const velho = ficheiroDoLogo(antigo, tid)
+    if (velho) { try { await supabase.storage.from(SHOP_BUCKET).remove([velho]) } catch { /* fica órfão */ } }
+    return reply.send({ ok: true })
+  })
+
+  // ── GUIA «PÔR A OFICINA A FUNCIONAR» (v134) ─────────────────
+  // O que falta a uma oficina nova para trabalhar, visto pelo dono no «Hoje». O que se consegue ver na base vê-se
+  // (dados, termos em vigor, equipa, primeira entrada); o que é só «já revi» marca-o o dono. As oficinas que já
+  // existiam quando o guia nasceu têm-no escondido, e qualquer dono o pode esconder.
+  const PASSOS_A_MAO = ['servicos', 'inspecao']
+  app.get('/setup/guide', { preHandler: [guard('config:manage')] }, async (req: any) => {
+    if (!(await temM0106())) return { show: false, steps: [] }
+    const tid = req.user.tid
+    return withTenant(tid, async (tx) => {
+      const [t] = await tx`select phone, address, logo_url, settings, setup_guide_dismissed_at from tenants where id = ${tid}`
+      if (!t || t.setup_guide_dismissed_at) return { show: false, steps: [] }
+      const [n] = await tx`
+        select (select count(*)::int from terms_versions where tenant_id = ${tid} and kind = 'geral' and active and activated_at is not null) as termos,
+               (select count(*)::int from terms_versions where tenant_id = ${tid} and kind = 'geral' and activated_at is null) as rascunho,
+               (select count(*)::int from users where tenant_id = ${tid} and active) as pessoas,
+               (select count(*)::int from job_orders where tenant_id = ${tid} and status not in ('draft', 'cancelled')) as entradas,
+               (select count(*)::int from service_types where tenant_id = ${tid} and active and ppi_level is not null) as tipos_ppi`
+      const cfg = typeof t.settings === 'string' ? JSON.parse(t.settings || '{}') : (t.settings || {})
+      const vistos: string[] = Array.isArray(cfg?.setup_seen) ? cfg.setup_seen : []
+      const steps = [
+        { key: 'dados', done: !!(t.phone && t.address), logo: !!t.logo_url },
+        { key: 'termos', done: n.termos > 0, draft: n.rascunho > 0 },
+        { key: 'servicos', done: vistos.includes('servicos'), manual: true },
+        { key: 'equipa', done: n.pessoas > 1 },
+        // quem não faz inspeções antes da compra não tem este passo
+        ...(n.tipos_ppi > 0 ? [{ key: 'inspecao', done: vistos.includes('inspecao'), manual: true }] : []),
+        { key: 'entrada', done: n.entradas > 0 },
+      ]
+      return { show: true, steps, allDone: steps.every(x => x.done) }
+    })
+  })
+  app.post('/setup/guide/step', { preHandler: [guard('config:manage')] }, async (req: any, reply) => {
+    const b = z.object({ key: z.string(), done: z.boolean() }).safeParse(req.body)
+    if (!b.success || !PASSOS_A_MAO.includes(b.data.key)) return reply.code(400).send({ error: 'Passo desconhecido.' })
+    const tid = req.user.tid
+    return withTenant(tid, async (tx) => {
+      const [t] = await tx`select settings from tenants where id = ${tid} for update`
+      const cfg = typeof t?.settings === 'string' ? JSON.parse(t.settings || '{}') : (t?.settings || {})
+      const vistos = new Set<string>(Array.isArray(cfg?.setup_seen) ? cfg.setup_seen : [])
+      if (b.data.done) vistos.add(b.data.key); else vistos.delete(b.data.key)
+      await tx`update tenants set settings = ${JSON.stringify({ ...cfg, setup_seen: [...vistos] })}::jsonb where id = ${tid}`
+      return reply.send({ ok: true })
+    })
+  })
+  app.post('/setup/guide/dismiss', { preHandler: [guard('config:manage')] }, async (req: any, reply) => {
+    if (!(await temM0106())) return reply.send({ ok: true })
+    const tid = req.user.tid
+    return withTenant(tid, async (tx) => {
+      await tx`update tenants set setup_guide_dismissed_at = coalesce(setup_guide_dismissed_at, now()) where id = ${tid}`
+      await audit(tx, tid, req.user.sub, 'setup.guide_dismiss', 'tenant', tid, {})
       return reply.send({ ok: true })
     })
   })

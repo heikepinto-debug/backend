@@ -32,14 +32,16 @@ export async function updateRoutes(app: FastifyInstance) {
   // Só o que este utilizador ainda não viu — alimenta o popup.
   app.get('/updates/unseen', { preHandler: [guard()] }, async (req: any) => {
     return withTenant(req.user.tid, async (tx) => {
-      const [u] = await tx`select updates_seen_at from users where id = ${req.user.sub}`
-      const desde = u?.updates_seen_at ?? null
+      // (v134) «Por ver» é o que saiu desde a última vez que a pessoa viu as novidades ou, se nunca as viu, desde que a
+      // conta dela existe. Quem chega de novo (o dono de uma oficina nova, um colega acabado de criar) deixa de ser
+      // recebido com oito avisos sobre coisas que nunca conheceu de outra maneira.
+      const [u] = await tx`select updates_seen_at, created_at from users where id = ${req.user.sub}`
+      const desde = u?.updates_seen_at ?? u?.created_at ?? null
       const rows = desde
         ? await tx`select version, released_at, title, items from app_updates
                    where released_at > ${desde} order by released_at desc limit ${MAX_POPUP}`
-        : await tx`select version, released_at, title, items from app_updates
-                   order by released_at desc limit ${MAX_POPUP}`
-      return { updates: rows, primeiraVez: !desde }
+        : await tx`select version, released_at, title, items from app_updates order by released_at desc limit ${MAX_POPUP}`
+      return { updates: rows, primeiraVez: !u?.updates_seen_at }
     })
   })
 

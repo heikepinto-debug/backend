@@ -23,7 +23,6 @@ import { ppiModelRoutes } from './modules/ppi-model.js'
 import { supplierRoutes } from './modules/suppliers.js'
 import { qcRoutes } from './modules/qc.js'
 import { adminRoutes } from './modules/admin.js'
-import { skillRoutes } from './modules/skills.js'
 import { ledgerRoutes } from './modules/ledger.js'
 import { todayRoutes } from './modules/today.js'
 import { statementRoutes } from './modules/statements.js'
@@ -32,7 +31,10 @@ import { stockRoutes } from './modules/stock.js'
 import { shopAdminRoutes, shopApiRoutes } from './modules/shop.js'
 import { shopOrderRoutes } from './modules/shop-orders.js'
 import { handoverRoutes } from './modules/handover.js'
-import { sql } from './lib/core.js'
+import { garageRoutes } from './modules/garage.js'
+import { siteRoutes } from './modules/site.js'
+import { demoRoutes } from './modules/demo.js'
+import { sql, quemPede, pedidoInterno } from './lib/core.js'
 import { PACOTE } from './lib/pacote.js'
 
 const app = Fastify({ logger: { level: process.env.NODE_ENV === 'production' ? 'warn' : 'info' } })
@@ -67,7 +69,7 @@ await app.register(cors, {
   credentials: true,
 })
 await app.register(jwt, { secret: process.env.JWT_SECRET! })
-await app.register(rateLimit, { max: 300, timeWindow: '1 minute' })
+await app.register(rateLimit, { max: 300, timeWindow: '1 minute', keyGenerator: quemPede, allowList: (req: any) => pedidoInterno(req) })      // (v135) conta por visitante, não pelo encaminhador; os pedidos do próprio servidor não contam
 
 app.decorate('auth', async (req: any, reply: any) => {
   try { await req.jwtVerify() } catch { reply.code(401).send({ error: 'Não autenticado' }) }
@@ -98,7 +100,6 @@ await app.register(ppiModelRoutes, { prefix: '/api/v1' })
 await app.register(supplierRoutes, { prefix: '/api/v1' })
 await app.register(qcRoutes, { prefix: '/api/v1' })
 await app.register(adminRoutes, { prefix: '/api/v1' })
-await app.register(skillRoutes, { prefix: '/api/v1' })
 await app.register(ledgerRoutes, { prefix: '/api/v1' })
 await app.register(todayRoutes, { prefix: '/api/v1' })
 await app.register(statementRoutes, { prefix: '/api/v1' })
@@ -107,6 +108,9 @@ await app.register(stockRoutes, { prefix: '/api/v1' })
 await app.register(shopAdminRoutes, { prefix: '/api/v1' })
 await app.register(shopOrderRoutes, { prefix: '/api/v1' })       // as encomendas da loja, do lado da oficina
 await app.register(handoverRoutes, { prefix: '/api/v1' })       // o carro num fornecedor: como foi deixado e como voltou
+await app.register(garageRoutes, { prefix: '/api/v1' })         // a página do cliente de cada carro (v135)
+await app.register(siteRoutes, { prefix: '/api/v1' })           // os pedidos de demonstração que chegam pelo site (v135)
+await app.register(demoRoutes, { prefix: '/api/v1' })           // a oficina de exemplo e os exemplos do site (v135)
 await app.register(shopApiRoutes, { prefix: '/api/v1/shop' })      // o servidor da loja online, com a chave da oficina
 await app.register(settingsRoutes, { prefix: '/api/v1' })
 await app.register(bulkRoutes, { prefix: '/api/v1' })

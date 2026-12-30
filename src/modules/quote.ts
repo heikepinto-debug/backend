@@ -13,7 +13,7 @@
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import PDFDocument from 'pdfkit'
-import { withTenant, audit, can, supabase, BUCKET } from '../lib/core.js'
+import { withTenant, audit, can, supabase, BUCKET, fusoDe, FUSO_PADRAO, dataSo } from '../lib/core.js'
 
 function guard(perm: string) {
   return async (req: any, reply: any) => {
@@ -302,7 +302,7 @@ export async function quoteRoutes(app: FastifyInstance) {
     const d = await withTenant(req.user.tid, async (tx) => {
       const [jo] = await tx`
         select jo.id, jo.number, v.plate, v.brand, v.model, c.full_name as customer, c.phone as customer_phone,
-               t.name as tenant_name, t.phone as tenant_phone, t.email as tenant_email, t.address as tenant_address, t.nuit as tenant_nuit
+               t.name as tenant_name, t.phone as tenant_phone, t.email as tenant_email, t.address as tenant_address, t.nuit as tenant_nuit, t.logo_url as tenant_logo
         from job_orders jo left join vehicles v on v.id = jo.vehicle_id left join customers c on c.id = jo.customer_id
         join tenants t on t.id = jo.tenant_id where jo.id = ${joId} and jo.tenant_id = ${req.user.tid}`
       if (!jo) return null
@@ -317,6 +317,11 @@ export async function quoteRoutes(app: FastifyInstance) {
       return { jo, version: null, draftOf: Number(v) + 1, date: new Date(), ...q }
     })
     if (!d) return reply.code(404).send({ error: 'Orçamento não encontrado' })
+    ;(d as any).fuso = await fusoDe(req.user.tid)      // (v134) a data do orçamento no fuso da oficina
+    // (v134) o logótipo da oficina no cabeçalho, como na ficha de entrada (se não se conseguir ler, o orçamento sai sem ele)
+    if ((d as any).jo?.tenant_logo) {
+      try { const res = await fetch((d as any).jo.tenant_logo); if (res.ok) (d as any).logo_buf = Buffer.from(await res.arrayBuffer()) } catch { /* sem logótipo */ }
+    }
     let buf: Buffer
     try { buf = await quotePdf(d) } catch { return reply.code(500).send({ error: 'Não foi possível gerar o PDF.' }) }
     const path = `${req.user.tid}/orcamentos/${joId}/orcamento-${d.version ? 'v' + d.version : 'rascunho'}-${Date.now()}.pdf`
@@ -340,12 +345,14 @@ function quotePdf(d: any): Promise<Buffer> {
       // 12.700,00 MT — agrupado à mão, para sair igual em qualquer servidor
       const mt = (v: any) => { const [int, dec] = (Number(v) || 0).toFixed(2).split('.'); return int.replace(/\B(?=(\d{3})+(?!\d))/g, '.') + ',' + dec + ' MT' }
       const jo = d.jo
-      doc.font('Helvetica-Bold').fontSize(16).fillColor('#14181F').text(clean(jo.tenant_name), M, M)
-      doc.font('Helvetica').fontSize(9).fillColor('#555').text(clean([jo.tenant_address, jo.tenant_phone, jo.tenant_email, jo.tenant_nuit ? 'NUIT ' + jo.tenant_nuit : null].filter(Boolean).join('  ·  ')), M, M + 22, { width: 330 })
+      let hx = M
+      if (d.logo_buf) { try { doc.image(d.logo_buf, M, M - 4, { fit: [46, 46] }); hx = M + 58 } catch { /* imagem que o PDF não sabe ler: sai sem ela */ } }
+      doc.font('Helvetica-Bold').fontSize(16).fillColor('#14181F').text(clean(jo.tenant_name), hx, M)
+      doc.font('Helvetica').fontSize(9).fillColor('#555').text(clean([jo.tenant_address, jo.tenant_phone, jo.tenant_email, jo.tenant_nuit ? 'NUIT ' + jo.tenant_nuit : null].filter(Boolean).join('  ·  ')), hx, M + 22, { width: 330 - (hx - M) })
       doc.font('Helvetica-Bold').fontSize(13).fillColor('#14181F').text('ORÇAMENTO', R - 200, M, { width: 200, align: 'right' })
       doc.font('Helvetica').fontSize(9).fillColor('#555')
         .text(clean(`${jo.number}${d.version ? ' · versão ' + d.version : ' · rascunho'}`), R - 200, M + 18, { width: 200, align: 'right' })
-        .text(new Date(d.date).toLocaleDateString('pt-PT'), R - 200, M + 30, { width: 200, align: 'right' })
+        .text(dataSo(d.date, d.fuso || FUSO_PADRAO), R - 200, M + 30, { width: 200, align: 'right' })
       let y = M + 62
       doc.moveTo(M, y).lineTo(R, y).strokeColor('#D9DCD7').lineWidth(1).stroke(); y += 12
       doc.font('Helvetica-Bold').fontSize(10).fillColor('#14181F').text(clean(jo.customer || 'Cliente'), M, y)

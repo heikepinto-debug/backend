@@ -8,7 +8,7 @@
 // ============================================================
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
-import { withTenant, audit, can } from '../lib/core.js'
+import { withTenant, audit, can, temM0106 } from '../lib/core.js'
 
 function guard(perm: string) {
   return async (req: any, reply: any) => {
@@ -22,6 +22,9 @@ const TypeSchema = z.object({
   clientPresence: z.enum(['waits', 'leaves']).default('leaves'),
   allowsQuickEntry: z.boolean().optional(),
   skipsDiagnosis: z.boolean().optional(),      // serviço directo: o carro que vem só para isto vai da entrada ao orçamento (v123)
+  // (v134) duas marcas próprias, em vez de adivinhar pelo nome do serviço:
+  ppiLevel: z.enum(['basic', 'standard', 'premium']).nullable().optional(),   // é uma inspeção antes da compra, e de que nível (nulo = não é)
+  specialNotice: z.boolean().optional(),                                       // pede o aviso de serviço especial na assinatura
   sortOrder: z.number().int().optional(),
 })
 
@@ -31,12 +34,14 @@ export async function serviceTypeRoutes(app: FastifyInstance) {
   // ?all=1, a gestão vê também os desactivados.
   app.get('/service-types', { preHandler: [guard('reception:read')] }, async (req: any) => {
     const all = req.query?.all === '1' || req.query?.all === 'true'
+    const novo = await temM0106()      // sem a migration 0106 a lista sai sem as marcas, e a aplicação volta à regra do nome
     return withTenant(req.user.tid, async (tx) => {
+      const marcas = novo ? tx`, ppi_level, special_notice` : tx``
       const rows = all
-        ? await tx`select id, name, client_presence, allows_quick_entry, skips_diagnosis, sort_order, active
+        ? await tx`select id, name, client_presence, allows_quick_entry, skips_diagnosis${marcas}, sort_order, active
                    from service_types where tenant_id = ${req.user.tid}
                    order by active desc, sort_order, name`
-        : await tx`select id, name, client_presence, allows_quick_entry, skips_diagnosis, sort_order, active
+        : await tx`select id, name, client_presence, allows_quick_entry, skips_diagnosis${marcas}, sort_order, active
                    from service_types where tenant_id = ${req.user.tid} and active = true
                    order by sort_order, name`
       return { data: rows }
@@ -48,12 +53,17 @@ export async function serviceTypeRoutes(app: FastifyInstance) {
     const body = TypeSchema.safeParse(req.body)
     if (!body.success) return reply.code(400).send({ error: 'Dados inválidos', details: body.error.flatten() })
     const d = body.data
+    const novo = await temM0106()
     return withTenant(req.user.tid, async (tx) => {
       // Ordem: a seguir ao maior, se não vier definida.
       const [{ prox }] = await tx`
         select coalesce(max(sort_order), 0) + 1 as prox
         from service_types where tenant_id = ${req.user.tid}`
-      const [t] = await tx`
+      const [t] = novo ? await tx`
+        insert into service_types (tenant_id, name, client_presence, allows_quick_entry, skips_diagnosis, ppi_level, special_notice, sort_order, created_by)
+        values (${req.user.tid}, ${d.name.trim()}, ${d.clientPresence}, ${d.allowsQuickEntry ?? false}, ${d.skipsDiagnosis ?? false},
+                ${d.ppiLevel ?? null}, ${d.specialNotice ?? false}, ${d.sortOrder ?? prox}, ${req.user.sub})
+        returning id, name, client_presence, allows_quick_entry, skips_diagnosis, ppi_level, special_notice, sort_order, active` : await tx`
         insert into service_types (tenant_id, name, client_presence, allows_quick_entry, skips_diagnosis, sort_order, created_by)
         values (${req.user.tid}, ${d.name.trim()}, ${d.clientPresence}, ${d.allowsQuickEntry ?? false}, ${d.skipsDiagnosis ?? false},
                 ${d.sortOrder ?? prox}, ${req.user.sub})
@@ -81,6 +91,11 @@ export async function serviceTypeRoutes(app: FastifyInstance) {
           sort_order = coalesce(${d.sortOrder ?? null}, sort_order),
           active = coalesce(${d.active ?? null}, active)
         where id = ${id}`
+      // (v134) as duas marcas. O nível da inspeção pode voltar a nulo (deixa de ser inspeção): não cabe num coalesce.
+      if (await temM0106()) {
+        if (d.specialNotice !== undefined) await tx`update service_types set special_notice = ${d.specialNotice} where id = ${id} and tenant_id = ${req.user.tid}`
+        if (d.ppiLevel !== undefined) await tx`update service_types set ppi_level = ${d.ppiLevel} where id = ${id} and tenant_id = ${req.user.tid}`
+      }
       await audit(tx, req.user.tid, req.user.sub, 'service_type.edit', 'service_type', id, { campos: Object.keys(d) })
       return reply.send({ ok: true })
     })

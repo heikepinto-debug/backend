@@ -7,8 +7,9 @@
 // O PPI vive à parte da OS: é inspeção, não reparação.
 // ============================================================
 import { FastifyInstance } from 'fastify'
+import { exemploDoSite } from './demo.js'
 import { z } from 'zod'
-import { sql, withTenant, audit, can, supabase, BUCKET } from '../lib/core.js'
+import { sql, withTenant, audit, can, supabase, BUCKET, temM0106 } from '../lib/core.js'
 import { generatePpiReport } from '../lib/pdf.js'
 
 function guard(perm: string) {
@@ -114,6 +115,12 @@ export async function ppiRoutes(app: FastifyInstance) {
   }
 
   app.get('/public/ppi/:token', async (req: any, reply) => {
+    // «exemplo» é o relatório de exemplo do site: uma fotografia da oficina de exemplo, e não dados ao vivo (ver demo.ts)
+    if (req.params.token === 'exemplo') {
+      const ex = await exemploDoSite('report')
+      if (!ex) return reply.code(404).send({ error: 'Relatório não encontrado' })
+      return reply.send({ ...ex, expiresAt: null, repairRequestedAt: null })
+    }
     const r = await porToken(req.params.token)
     if (r.erro === 404) return reply.code(404).send({ error: 'Relatório não encontrado' })
     if (r.erro === 410) return reply.code(410).send({ error: 'Este link expirou', expired: true })
@@ -188,7 +195,8 @@ export async function ppiRoutes(app: FastifyInstance) {
   // oficina decide. O pedido entra nas Marcações como marcação simples
   // (o fluxo que já existe). Um pedido por inspeção: repetir actualiza-o.
   app.post('/public/ppi/:token/repair-request', { config: { rateLimit: { max: 6, timeWindow: '10 minutes' } } }, async (req: any, reply) => {
-    const r = await porToken(req.params.token)
+    const exemplo = req.params.token === 'exemplo'
+    const r: any = exemplo ? { erro: (await exemploDoSite('report')) ? 0 : 404 } : await porToken(req.params.token)
     if (r.erro === 404) return reply.code(404).send({ error: 'Relatório não encontrado' })
     if (r.erro === 410) return reply.code(410).send({ error: 'Este link expirou', expired: true })
     const b = z.object({
@@ -197,6 +205,8 @@ export async function ppiRoutes(app: FastifyInstance) {
       note: z.string().trim().max(500).nullable().optional(),
     }).safeParse({ ...(req.body || {}), phone: String((req.body || {}).phone || '').replace(/[^\d+]/g, '') })
     if (!b.success) return reply.code(400).send({ error: 'Escreva o seu nome e um telefone para a oficina lhe ligar.' })
+    // no exemplo do site o pedido não vai para lado nenhum: o que o visitante escreveu não se guarda
+    if (exemplo) return reply.send({ ok: true, demo: true })
     const insp: any = r.insp
     return withTenant(insp.tenant_id, async (tx) => {
       const [car] = await tx`select v.plate, v.brand, v.model from job_orders jo join vehicles v on v.id = jo.vehicle_id where jo.id = ${insp.job_order_id}`
@@ -274,16 +284,23 @@ export async function ppiRoutes(app: FastifyInstance) {
         select id, level, status from ppi_inspections
         where job_order_id = ${jobOrderId} and tenant_id = ${req.user.tid} limit 1`
       if (existe) return reply.send(existe)
-      // Nível a partir do serviço PPI escolhido na entrada ("PPI — Standard").
-      // Se não der para inferir, usa o nível pedido (por omissão, standard).
-      const [svc] = await tx`
-        select type_name from job_services
-        where job_order_id = ${jobOrderId} and type_name ilike '%PPI%' limit 1`
+      // (v134) O nível é o do tipo de serviço de inspeção escolhido na entrada (a marca do tipo, e não o nome).
+      // Sem tipo marcado, usa-se o nível pedido (por omissão, standard). Sem a migration 0106, ainda se lê do nome.
       let lvl = level
-      const nome = (svc?.type_name || '').toLowerCase()
-      if (nome.includes('premium')) lvl = 'premium'
-      else if (nome.includes('básico') || nome.includes('basico')) lvl = 'basic'
-      else if (nome.includes('standard')) lvl = 'standard'
+      if (await temM0106()) {
+        const [svc] = await tx`
+          select st.ppi_level from job_services js join service_types st on st.id = js.service_type_id and st.tenant_id = js.tenant_id
+          where js.job_order_id = ${jobOrderId} and js.tenant_id = ${req.user.tid} and st.ppi_level is not null limit 1`
+        if (svc?.ppi_level) lvl = svc.ppi_level
+      } else {
+        const [svc] = await tx`
+          select type_name from job_services
+          where job_order_id = ${jobOrderId} and type_name ilike '%PPI%' limit 1`
+        const nome = (svc?.type_name || '').toLowerCase()
+        if (nome.includes('premium')) lvl = 'premium'
+        else if (nome.includes('básico') || nome.includes('basico')) lvl = 'basic'
+        else if (nome.includes('standard')) lvl = 'standard'
+      }
       const [insp] = await tx`
         insert into ppi_inspections (tenant_id, job_order_id, level, started_by)
         values (${req.user.tid}, ${jobOrderId}, ${lvl}, ${req.user.sub})

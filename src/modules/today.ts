@@ -18,15 +18,18 @@ export async function todayRoutes(app: FastifyInstance) {
   app.get('/today', async (req: any, reply) => {
     try { await req.jwtVerify() } catch { return reply.code(401).send({ error: 'Não autenticado' }) }
     const perms = req.user.perms
-    if (!can(perms, 'reception:read')) return reply.code(403).send({ error: 'Sem permissão', needed: 'reception:read' })
+    // (v134) Quem só trata do stock e das encomendas da loja (o perfil «Vendedor») também tem um «Hoje»: sem carros
+    // nenhuns, só com o que é dele. Até aqui recebia «sem permissão» e o ecrã de entrada ficava a carregar para sempre.
+    const veCarros = can(perms, 'reception:read')
+    if (!veCarros && !can(perms, 'stock:read')) return reply.code(403).send({ error: 'Sem permissão', needed: 'reception:read' })
     const tid = req.user.tid, me = req.user.sub
     const dono = can(perms, 'pricing:manage')
 
     return withTenant(tid, async (tx) => {
       // As marcações que passaram o prazo sem serem tratadas saem das listas (v122).
-      await expirarMarcacoes(tx, tid)
+      if (veCarros) await expirarMarcacoes(tx, tid)
       // Carros na oficina, já com a fase "humana" calculada.
-      const cars = await tx`
+      const cars = !veCarros ? [] : await tx`
         select jo.id, jo.number, jo.status, jo.payment_status, jo.diag_submitted_by,
                v.plate, v.brand, v.model, c.full_name as customer,
                (qc.status = 'approved') as qc_ok,
@@ -150,7 +153,7 @@ export async function todayRoutes(app: FastifyInstance) {
       }
 
       // Os meus serviços por fazer (quem está atribuído ao trabalho).
-      const meus = await tx`
+      const meus = !veCarros ? [] : await tx`
         select distinct jo.id, v.plate, v.brand, v.model
         from job_service_workers w
         join job_services s on s.id = w.job_service_id
@@ -239,7 +242,7 @@ export async function todayRoutes(app: FastifyInstance) {
         ].sort((a: any, b: any) => (a.booking_date ? new Date(a.booking_date).getTime() : Infinity) - (b.booking_date ? new Date(b.booking_date).getTime() : Infinity))
       }
 
-      return { inShop: cars.length, pipeline, needs, stale, cars: carsOut, bookings }
+      return { inShop: cars.length, pipeline, needs, stale, cars: carsOut, bookings, ...(veCarros ? {} : { noCars: true }) }
     })
   })
 }

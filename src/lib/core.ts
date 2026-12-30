@@ -1,6 +1,7 @@
 // ============================================================
 // OFICINAHUB — lib central: DB com contexto de tenant, auth, audit
 // ============================================================
+import { randomBytes } from 'node:crypto'
 import postgres from 'postgres'
 import bcrypt from 'bcryptjs'
 import { createClient } from '@supabase/supabase-js'
@@ -46,12 +47,124 @@ export async function withTenant<T>(
 ): Promise<T> {
   // enquanto estiver "off", volta a tentar de minuto a minuto (ex.: migration aplicada depois do deploy)
   if (isolation === 'off' && Date.now() - lastProbe > 60_000) await probeTenantIsolation()
-  return sql.begin(async (tx) => {
+  const p = sql.begin(async (tx) => {
     await tx`select set_config('app.current_tenant', ${tenantId}, true)`
     if (isolation === 'enforced') await tx`set local role oh_app`
     return fn(tx)
   }) as Promise<T>
+  // (v135) fica-se a saber quando a transacção assenta (ver transaccoesAssentes); nada muda para quem a pediu
+  emCurso.add(p); p.then(() => emCurso.delete(p), () => emCurso.delete(p))
+  return p
 }
+
+// ── As transacções em curso (v135) ───────────────────────────
+// As rotas respondem um instante ANTES de a transacção delas fechar (a resposta parte de dentro do withTenant). Para
+// quem pede pela rede isso não se nota. Mas quem chama as rotas de dentro do próprio servidor, umas a seguir às
+// outras (a oficina de exemplo é feita assim), tem de esperar que cada uma assente antes de pedir a seguinte.
+const emCurso = new Set<Promise<unknown>>()
+export const transaccoesAssentes = async (): Promise<void> => { while (emCurso.size) await Promise.allSettled([...emCurso]) }
+
+// Um segredo que só este processo conhece (nasce ao arrancar e não sai daqui). Os pedidos que o servidor faz às
+// suas próprias rotas levam-no, e não contam para os limites por minuto: ninguém de fora o consegue adivinhar.
+export const SEGREDO_INTERNO = randomBytes(24).toString('hex')
+export const pedidoInterno = (req: any): boolean => req?.headers?.['x-oh-interno'] === SEGREDO_INTERNO
+
+// ── A migration 0106 já foi aplicada? (v134) ─────────────────
+// O servidor pode chegar antes da migration (não devia: a ordem é migration, servidor, aplicação). Enquanto ela
+// não estiver lá, o que é novo fica calado e o que já havia continua a trabalhar como antes: ninguém fica sem
+// conseguir dar entrada a um carro por causa de uma coluna que ainda não existe. Volta a espreitar de minuto a minuto.
+// (v135) Enquanto a primeira pergunta à base está a caminho, quem chegar a seguir espera por essa resposta em vez de
+// receber um «ainda não» por omissão: dois pedidos no mesmo instante, logo a seguir a um arranque, têm a mesma resposta.
+let m0106 = false, m0106Vista = 0, m0106AVer: Promise<boolean> | null = null
+export async function temM0106(): Promise<boolean> {
+  if (m0106) return true
+  if (m0106AVer) return m0106AVer
+  if (Date.now() - m0106Vista < 60_000) return false
+  m0106Vista = Date.now()
+  m0106AVer = (async () => {
+    try {
+      const [r] = await sql`select 1 as ok from information_schema.columns
+                            where table_schema = 'public' and table_name = 'service_types' and column_name = 'ppi_level'`
+      m0106 = !!r
+    } catch { /* base em baixo: fica como estava */ }
+    return m0106
+  })()
+  try { return await m0106AVer } finally { m0106AVer = null }
+}
+
+// ── A migration 0107 já foi aplicada? (v135) ─────────────────
+// A mesma regra da 0106: enquanto não estiver lá, a página do cliente, os pedidos do site e a oficina de exemplo
+// ficam calados, e o resto trabalha como antes.
+let m0107 = false, m0107Vista = 0, m0107AVer: Promise<boolean> | null = null
+export async function temM0107(): Promise<boolean> {
+  if (m0107) return true
+  if (m0107AVer) return m0107AVer
+  if (Date.now() - m0107Vista < 60_000) return false
+  m0107Vista = Date.now()
+  m0107AVer = (async () => {
+    try {
+      // precisa também da 0106 (as marcas de inspeção nos tipos de serviço dizem que visitas contam) e da tabela dos exemplos do site
+      const [r] = await sql`select (select count(*)::int from information_schema.columns
+                                    where table_schema = 'public' and ((table_name = 'vehicles' and column_name = 'share_customer_id')
+                                                                    or (table_name = 'service_types' and column_name = 'ppi_level'))) as n,
+                                   to_regclass('public.demo_examples') is not null as exemplos`
+      m0107 = r?.n === 2 && r?.exemplos === true
+    } catch { /* base em baixo: fica como estava */ }
+    return m0107
+  })()
+  try { return await m0107AVer } finally { m0107AVer = null }
+}
+
+// ── Quem faz o pedido (v135) ─────────────────────────────────
+// Os limites de pedidos por minuto contam por endereço. Atrás do encaminhador da plataforma onde o servidor corre,
+// o endereço da ligação é o do encaminhador (o mesmo para toda a gente): o do visitante vem no cabeçalho que a
+// plataforma escreve (X-Real-IP). Usa-se esse quando existe e tem cara de endereço; senão, o da ligação.
+// CLIENT_IP_HEADER muda o nome do cabeçalho; vazio (CLIENT_IP_HEADER=) desliga e volta a contar pela ligação.
+const CABECALHO_IP = (process.env.CLIENT_IP_HEADER ?? 'x-real-ip').trim().toLowerCase()
+export function quemPede(req: any): string {
+  if (CABECALHO_IP) {
+    const bruto = req?.headers?.[CABECALHO_IP]
+    const v = String(Array.isArray(bruto) ? bruto[0] : (bruto ?? '')).split(',')[0].trim()
+    if (v && v.length <= 45 && /^[0-9a-fA-F:.]+$/.test(v) && /[.:]/.test(v)) return v
+  }
+  return String(req?.ip || '')
+}
+
+// ── O endereço da aplicação (v135) ───────────────────────────
+// Para os links e os QR que o servidor escreve (a página do cliente). É a origem de onde veio o pedido, se for uma
+// das origens que o servidor aceita; senão a primeira dessas. Não precisa de variável nova (APP_URL é opcional).
+export const origensDaApp = (): string[] => (process.env.CORS_ORIGINS || 'http://localhost:5173').split(',').map(x => x.trim().replace(/\/+$/, '')).filter(Boolean)
+export function enderecoDaApp(req?: any): string {
+  const fixo = String(process.env.APP_URL || '').trim().replace(/\/+$/, '')      // opcional: se existir, manda
+  if (/^https?:\/\//.test(fixo)) return fixo
+  const lista = origensDaApp()
+  const o = String(req?.headers?.origin || '').trim().replace(/\/+$/, '')
+  return o && lista.includes(o) ? o : (lista[0] || '')
+}
+
+// ── O fuso horário de cada oficina (v134) ────────────────────
+// As horas que o servidor ESCREVE (PDF da entrada, do orçamento, da inspeção) saem no fuso da oficina e não no da
+// máquina onde o servidor corre. Lido no máximo de 5 em 5 minutos por oficina.
+export const FUSO_PADRAO = 'Africa/Maputo'
+export const fusoValido = (tz: unknown): tz is string => {
+  if (typeof tz !== 'string' || !/^[A-Za-z_]+(\/[A-Za-z0-9_+-]+){0,2}$/.test(tz)) return false
+  try { new Intl.DateTimeFormat('pt-PT', { timeZone: tz }); return true } catch { return false }
+}
+const fusos = new Map<string, { tz: string; at: number }>()
+export async function fusoDe(tenantId: string): Promise<string> {
+  const c = fusos.get(tenantId)
+  if (c && Date.now() - c.at < 300_000) return c.tz
+  let tz = FUSO_PADRAO
+  if (await temM0106()) {
+    try { const [t] = await sql`select timezone from tenants where id = ${tenantId}`; if (fusoValido(t?.timezone)) tz = t.timezone } catch { /* fica o padrão */ }
+  }
+  fusos.set(tenantId, { tz, at: Date.now() })
+  return tz
+}
+export const esquecerFuso = (tenantId: string) => { fusos.delete(tenantId) }
+// Data e hora escritas, no fuso dado: «29/12/2026, 20:15» e «29/12/2026».
+export const dataHora = (d: any, tz: string) => new Date(d).toLocaleString('pt-PT', { timeZone: tz, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+export const dataSo = (d: any, tz: string) => new Date(d).toLocaleDateString('pt-PT', { timeZone: tz, day: '2-digit', month: '2-digit', year: 'numeric' })
 
 // ── Payload do JWT ───────────────────────────────────────────
 // ── Estado da sessão de cada pessoa (activa? permissões mudaram?) ──

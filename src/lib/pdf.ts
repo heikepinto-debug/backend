@@ -4,7 +4,8 @@
 // barras de cor da marca a destacar secções. Arquiva no Storage.
 // ============================================================
 import PDFDocument from 'pdfkit'
-import { withTenant, supabase, BUCKET } from './core.js'
+import { withTenant, supabase, BUCKET, fusoDe, FUSO_PADRAO, dataHora, dataSo } from './core.js'
+import { ligacaoParaAFicha, qrEmImagem } from '../modules/garage.js'
 
 const MZ = (n: number) => new Intl.NumberFormat('pt-PT').format(n)
 const FUEL_LABEL = (lvl: number) => `${Math.round((lvl / 8) * 100)}%`
@@ -48,6 +49,7 @@ function buildPdf(data: any): Promise<Buffer> {
     doc.on('error', reject)
 
     const brand = data.brand_primary || '#6B8C2A'
+    const tz = data.fuso || FUSO_PADRAO      // (v134) as horas saem no fuso da oficina, e não no da máquina do servidor
     const dark = '#1F2937'
     const ink = '#111827'
     const muted = '#6B7280'
@@ -78,13 +80,30 @@ function buildPdf(data: any): Promise<Buffer> {
     doc.fillColor(brand).fontSize(18).font('Helvetica-Bold')
       .text(clean(data.number), W - M - 200, headTop + 13, { width: 200, align: 'right' })
     doc.fillColor(muted).fontSize(8).font('Helvetica')
-      .text(new Date(data.received_at).toLocaleString('pt-PT'), W - M - 200, headTop + 36, { width: 200, align: 'right' })
+      .text(dataHora(data.received_at, tz), W - M - 200, headTop + 36, { width: 200, align: 'right' })
 
     // fio fino da marca a fechar o cabeçalho
     const hrY = 118
     doc.rect(M, hrY, CW, 2).fill(brand)
 
     let y = 140
+
+    // ── (v135) PÁGINA DO CLIENTE: o QR para acompanhar o carro ──
+    // Só sai quando esta visita tem página do cliente (página ligada, não é só uma inspeção, é do cliente actual).
+    if (data.page_qr_buf && data.page_url) {
+      const bh = 74
+      doc.roundedRect(M, y - 6, CW, bh, 6).fill(soft)
+      doc.roundedRect(M + 8, y + 1, 60, 60, 3).fill('#FFFFFF')
+      try { doc.image(data.page_qr_buf, M + 10, y + 3, { width: 56, height: 56 }) } catch {}
+      doc.fillColor(dark).fontSize(11).font('Helvetica-Bold')
+        .text('Acompanhe o seu carro pelo telemóvel', M + 80, y + 3, { width: CW - 92 })
+      doc.fillColor(ink).fontSize(8.5).font('Helvetica')
+        .text('Aponte a câmara para o código: vê em que passo está o carro, o que foi feito em cada visita e quando é o próximo serviço. Não precisa de conta nem de senha.',
+          M + 80, y + 20, { width: CW - 92, lineGap: 1.5 })
+      doc.fillColor(muted).fontSize(7.5).font('Helvetica')
+        .text(clean(data.page_url), M + 80, y + 49, { width: CW - 92, link: data.page_url, lineBreak: false })
+      y += bh + 12
+    }
 
     // ── Helper: cabeçalho de secção com barra de cor ────────
     const sectionHeader = (title: string) => {
@@ -142,7 +161,7 @@ function buildPdf(data: any): Promise<Buffer> {
     if (data.battery_reference) field('Referência da bateria', data.battery_reference)
     // Diagnóstico electrónico feito antes da assinatura: fica a constar da ficha que o cliente assina.
     if (data.scan_status === 'done' && data.scan_at && (!data.signed_at || new Date(data.scan_at) <= new Date(data.signed_at))) {
-      const q = new Date(data.scan_at).toLocaleString('pt-PT', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+      const q = dataHora(data.scan_at, tz)
       const nf = Number(data.scan_files || 0)
       field('Diagnóstico electrónico', `Feito à entrada (${q})${data.scan_note ? ': ' + clean(data.scan_note) : ''}. Relatório arquivado${nf ? ` (${nf} ${nf === 1 ? 'ficheiro' : 'ficheiros'})` : ''}.`)
     }
@@ -174,19 +193,34 @@ function buildPdf(data: any): Promise<Buffer> {
     }
 
     // ── TERMOS ──────────────────────────────────────────────
-    if (y > 560) { doc.addPage(); y = 48 }
-    sectionHeader('TERMOS E CONDIÇÕES ACEITES')
-    doc.fillColor('#4B5563').fontSize(8).font('Helvetica')
-      .text(clean(data.terms_content || ''), M + 12, y, { width: CW - 24, align: 'justify', lineGap: 1.5 })
-    y = doc.y + 16
+    // (v134) Só quando a entrada tem uma versão de termos aceite. Uma oficina sem termos em vigor não os mostra na
+    // assinatura, e a ficha não fala deles: antes saía a secção vazia e «Versão dos termos: 1.0».
+    const temTermos = !!(data.terms_version && data.terms_content)
+    if (temTermos) {
+      if (y > 560) { doc.addPage(); y = 48 }
+      sectionHeader('TERMOS E CONDIÇÕES ACEITES')
+      doc.fillColor('#4B5563').fontSize(8).font('Helvetica')
+        .text(clean(data.terms_content), M + 12, y, { width: CW - 24, align: 'justify', lineGap: 1.5 })
+      y = doc.y + 16
+    }
 
     // ── ASSINATURAS ─────────────────────────────────────────
     if (y > 640) { doc.addPage(); y = 48 }
     doc.moveTo(M, y).lineTo(W - M, y).strokeColor(line).lineWidth(1).stroke()
     y += 14
-    doc.fillColor(muted).fontSize(8.5).font('Helvetica')
-      .text(`Versão dos termos: ${clean(data.terms_version || '')}  ·  Aceites em ${new Date(data.terms_accepted_at || data.received_at).toLocaleString('pt-PT')}`, M, y)
-    y += 34
+    // O que ficou aceite e autorizado na assinatura, cada coisa com o seu registo.
+    const aceites: string[] = []
+    if (temTermos) aceites.push(`Versão dos termos: ${clean(data.terms_version)}  ·  Aceites em ${dataHora(data.terms_accepted_at || data.received_at, tz)}`)
+    const vistos: string[] = []
+    if (data.diagnosis_authorized_at) vistos.push('diagnóstico autorizado')
+    if (data.data_consent_at) vistos.push('tratamento dos dados consentido')
+    if (data.special_notice_accepted_at) vistos.push(`aviso de serviço especial aceite${data.special_notice_version ? ` (versão ${clean(data.special_notice_version)})` : ''}`)
+    if (vistos.length) aceites.push(`Na assinatura: ${vistos.join('; ')}.`)
+    for (const l of aceites) {
+      doc.fillColor(muted).fontSize(8.5).font('Helvetica').text(l, M, y, { width: CW })
+      y = doc.y + 3
+    }
+    y += aceites.length ? 21 : 8
 
     const colR = M + CW / 2 + 10
     if (data.signature_buf) {
@@ -212,7 +246,8 @@ function buildPdf(data: any): Promise<Buffer> {
 }
 
 // Recolhe os dados da JO, gera o PDF e arquiva-o no Storage
-export async function generateEntryPdf(tenantId: string, joId: string): Promise<string> {
+// `appUrl` é o endereço da aplicação (v135): com ele, a ficha leva o QR da página do cliente deste carro.
+export async function generateEntryPdf(tenantId: string, joId: string, appUrl = ''): Promise<string> {
   const prepared = await withTenant(tenantId, async (tx) => {
     const [jo] = await tx`
       select j.*, c.full_name as customer_name, c.phone as customer_phone, c.email as customer_email,
@@ -246,8 +281,16 @@ export async function generateEntryPdf(tenantId: string, joId: string): Promise<
 
     const folder = jo.pdf_archive_folder || 'recepcoes'
     jo.pdfPath = `${tenantId}/${folder}/${jo.number}.pdf`
+    // (v135) a página do cliente deste carro, se esta visita a tiver
+    // (num ponto de salvaguarda: se falhar, a ficha sai sem QR e o resto não se perde)
+    try { jo.page_url = await (tx as any).savepoint((sp: any) => ligacaoParaAFicha(sp, tenantId, joId, appUrl)) } catch { jo.page_url = null }
     return jo
   })
+  if (prepared.page_url) {
+    try { prepared.page_qr_buf = await qrEmImagem(prepared.page_url) } catch { /* sem QR, a ficha sai na mesma */ }
+  }
+
+  prepared.fuso = await fusoDe(tenantId)
 
   // Logo: descarrega do URL público (fora da transacção)
   if (prepared.logo_url) {
@@ -283,6 +326,7 @@ function buildPpiPdf(data: any): Promise<Buffer> {
 
    try {
     const brand = data.brand_primary || '#1B7A3D'
+    const tz = data.fuso || FUSO_PADRAO
     const dark = '#1F2937', ink = '#111827', muted = '#6B7280'
     const soft = tint(brand, 0.90), line = '#E5E7EB'
     const M = 48, W = 595, CW = W - M * 2
@@ -296,7 +340,7 @@ function buildPpiPdf(data: any): Promise<Buffer> {
     // Cabeçalho
     let hx = M
     if (data.logo_buf) { try { doc.image(data.logo_buf, M, y - 4, { fit: [46, 46] }); hx = M + 58 } catch {} }
-    doc.fillColor(brand).fontSize(17).font('Helvetica-Bold').text(clean(data.tenant_name || 'Fuel Injection Technology'), hx, y)
+    doc.fillColor(brand).fontSize(17).font('Helvetica-Bold').text(clean(data.tenant_name || 'Oficina'), hx, y)
     doc.fillColor(muted).fontSize(9).font('Helvetica').text('Relatório de Inspeção Pré-Compra (PPI)', hx, y + 22)
     y += 54
     doc.moveTo(M, y).lineTo(W - M, y).strokeColor(brand).lineWidth(2).stroke()
@@ -310,7 +354,7 @@ function buildPpiPdf(data: any): Promise<Buffer> {
       `Nível: PPI ${nivel}`,
       insp.year ? `Ano: ${insp.year}` : null,
       insp.km_entry != null ? `Km: ${insp.km_entry}` : null,
-      `Data: ${insp.done_at ? new Date(insp.done_at).toLocaleDateString('pt-PT') : new Date(insp.started_at).toLocaleDateString('pt-PT')}`,
+      `Data: ${dataSo(insp.done_at || insp.started_at, tz)}`,
       `Ref: ${clean(insp.jo_number || '')}`,
     ].filter(Boolean)
     doc.fillColor(muted).fontSize(9).font('Helvetica').text(info.join('     '), M, y, { width: CW })
@@ -361,7 +405,7 @@ function buildPpiPdf(data: any): Promise<Buffer> {
       M, y, { width: CW, align: 'justify' })
     y = doc.y + 8
     doc.fillColor(muted).fontSize(8).font('Helvetica').text(
-      clean(`${data.tenant_name || 'Fuel Injection Technology'} · ${insp.customer_phone ? '' : ''}Documento gerado em ${new Date().toLocaleDateString('pt-PT')}`),
+      clean(`${data.tenant_name || 'Oficina'} · Documento gerado em ${dataSo(new Date(), tz)}`),
       M, y, { width: CW, align: 'center' })
 
     doc.end()
@@ -379,6 +423,7 @@ export async function generatePpiReport(tenantId: string, inspectionId: string, 
     prepared.brand_primary = t?.brand_primary
     prepared.logo_url = t?.logo_url
   })
+  prepared.fuso = await fusoDe(tenantId)
   if (prepared.logo_url) {
     try { const res = await fetch(prepared.logo_url); if (res.ok) prepared.logo_buf = Buffer.from(await res.arrayBuffer()) } catch {}
   }

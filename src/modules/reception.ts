@@ -4,8 +4,9 @@
 // ============================================================
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
-import { withTenant, audit, can, supabase, BUCKET, sql } from '../lib/core.js'
+import { withTenant, temM0106, audit, can, supabase, BUCKET, sql, enderecoDaApp } from '../lib/core.js'
 import { generateEntryPdf } from '../lib/pdf.js'
+import { ParaOCliente, ERRO_PARA_O_CLIENTE, gravarParaOCliente } from './garage.js'
 import { pagamentoDoCarro } from './os.js'
 import { normPlaca, ligarSoltosAoCarro } from '../lib/placa.js'
 import { expirarMarcacoes } from '../lib/marcacoes.js'
@@ -29,6 +30,10 @@ function guard(perm: string) {
 // A unidade pode vir em falta: o assistente carrega-a ao abrir e, se esse pedido falhar (rede fraca), segue sem ela.
 // Resolve-se no servidor (unidadeDaEntrada) em vez de recusar a entrada inteira (v125).
 const UNIDADE = z.string().uuid().or(z.literal('')).nullable().optional()
+
+// Uma hora mandada pela aplicação (ISO). Uma hora que não se consegue ler recusa a entrada com o nome do campo,
+// em vez de rebentar na base de dados.
+const QUANDO = z.string().max(40).refine(v => !isNaN(Date.parse(v)), 'data').nullable().optional()
 
 const ReceptionSchema = z.object({
   offlineId: z.string().optional(),
@@ -82,8 +87,14 @@ const ReceptionSchema = z.object({
   priority: z.enum(['normal','urgent']).default('normal'),
   estimatedDelivery: z.string().optional(),
   bookingDate: z.string().optional(),               // marcação do cliente (opcional)
-  termsVersion: z.string(),
-  termsAcceptedAt: z.string(),
+  // (v134) Uma oficina sem termos em vigor não tem versão nenhuma para o cliente aceitar: a aplicação manda nulo.
+  termsVersion: z.string().max(20).nullable().optional(),
+  termsAcceptedAt: QUANDO,
+  // O que o cliente autorizou na assinatura, à parte dos termos: a hora de cada visto.
+  diagnosisAuthorizedAt: QUANDO,
+  dataConsentAt: QUANDO,
+  specialNoticeVersion: z.string().max(20).nullable().optional(),      // nulo quando o aviso mostrado foi o texto de reserva
+  specialNoticeAcceptedAt: QUANDO,
 })
 
 // ── Dizer o que o servidor não aceitou (v125) ─────────────────
@@ -97,6 +108,8 @@ const NOME_DO_CAMPO: Record<string, string> = {
   intentions: 'o que o cliente relatou', services: 'os serviços escolhidos', serviceDescription: 'as notas do serviço',
   clientPresence: 'se o cliente espera ou deixa o carro', entryType: 'o tipo de entrada', wantsOldParts: 'as peças antigas',
   batteryReference: 'a referência da bateria', bookingDate: 'a data da marcação', termsVersion: 'os termos', termsAcceptedAt: 'os termos',
+  diagnosisAuthorizedAt: 'a autorização do diagnóstico', dataConsentAt: 'o consentimento dos dados',
+  specialNoticeVersion: 'o aviso de serviço especial', specialNoticeAcceptedAt: 'o aviso de serviço especial',
   source: 'a origem da entrada', priority: 'a prioridade', estimatedDelivery: 'a data prevista', isNonRunner: 'se o carro entrou sem funcionar',
 }
 // Dentro do cliente e da viatura diz-se qual é o campo: «o email do cliente» ajuda mais do que «o cliente».
@@ -127,6 +140,28 @@ async function unidadeDaEntrada(tx: any, tid: string, pedida?: string | null): P
   return primeira?.id ?? null
 }
 const SEM_UNIDADE = { error: 'Dados incompletos: a unidade da oficina.', fields: ['businessUnitId'] }
+
+// (v134) Os termos que o cliente aceitou. Só se grava uma versão que exista nesta oficina e que tenha estado em
+// vigor: até aqui a aplicação mandava «1.0» quando a oficina não tinha termos nenhuns, e a entrada ficava a dizer
+// que o cliente tinha aceitado uma versão que não existia.
+async function termosAceites(tx: any, tid: string, versao?: string | null, quando?: string | null): Promise<{ versao: string | null; quando: string | null }> {
+  if (!versao) return { versao: null, quando: null }
+  const [t] = await tx`select 1 from terms_versions where tenant_id = ${tid} and kind = 'geral' and version = ${versao} and activated_at is not null limit 1`
+  return t ? { versao, quando: quando || new Date().toISOString() } : { versao: null, quando: null }
+}
+// (v134) O resto da assinatura: autorização do diagnóstico, consentimento dos dados e aviso de serviço especial.
+// As colunas chegam com a migration 0106; sem ela, a entrada grava-se como até aqui.
+async function gravarAssinatura(tx: any, tid: string, joId: string, d: any) {
+  if (!(await temM0106())) return
+  let avisoVersao: string | null = null
+  if (d.specialNoticeAcceptedAt && d.specialNoticeVersion) {
+    const [a] = await tx`select 1 from terms_versions where tenant_id = ${tid} and kind = 'servico_especial' and version = ${d.specialNoticeVersion} and activated_at is not null limit 1`
+    if (a) avisoVersao = d.specialNoticeVersion
+  }
+  await tx`update job_orders set diagnosis_authorized_at = ${d.diagnosisAuthorizedAt ?? null}, data_consent_at = ${d.dataConsentAt ?? null},
+           special_notice_version = ${avisoVersao}, special_notice_accepted_at = ${d.specialNoticeAcceptedAt ?? null}
+           where id = ${joId} and tenant_id = ${tid}`
+}
 
 // Rascunho: só cliente + viatura são obrigatórios; o resto é livre.
 const DraftSchema = z.object({
@@ -253,6 +288,8 @@ export async function receptionRoutes(app: FastifyInstance) {
         if (existing) return reply.send({ id: existing.id, number: existing.number, duplicate: true })
       }
 
+      const termos = await termosAceites(tx, req.user.tid, d.termsVersion, d.termsAcceptedAt)
+
       // Finalizar um rascunho existente? (mantém o mesmo registo e número)
       const draftId = (req.body as any).draftId as string | undefined
       // O mesmo pedido outra vez (a resposta do primeiro perdeu-se pelo caminho): o rascunho já foi finalizado.
@@ -335,10 +372,11 @@ export async function receptionRoutes(app: FastifyInstance) {
               intentions = ${JSON.stringify(d.intentions)}, service_description = ${d.serviceDescription || null},
               priority = ${d.priority}, booking_date = ${d.bookingDate || null},
               received_by = ${req.user.sub}, received_at = now(),
-              terms_version = ${d.termsVersion}, terms_accepted_at = ${d.termsAcceptedAt},
+              terms_version = ${termos.versao}, terms_accepted_at = ${termos.quando},
               updated_at = now()
             where id = ${draftId}
             returning id, number, draft_created_by`
+          await gravarAssinatura(tx, req.user.tid, jo.id, d)
           await syncJobServices(tx, req.user.tid, jo.id, req.user.sub, d.services)
           await audit(tx, req.user.tid, req.user.sub, 'reception.finalize_draft', 'job_order', jo.id, {
             number: jo.number, started_by: jo.draft_created_by, finalized_by: req.user.sub,
@@ -373,11 +411,12 @@ export async function receptionRoutes(app: FastifyInstance) {
           ${d.batteryReference || null}, ${JSON.stringify(d.systemsCheck ?? {})}, ${d.wantsOldParts ?? null}, ${d.docsStatus ?? null},
           ${JSON.stringify(d.intentions ?? [])}, ${d.serviceDescription || null}, ${d.priority ?? 'normal'},
           ${d.estimatedDelivery || null}, ${d.bookingDate || null}, ${req.user.sub}, ${d.offlineId || null},
-          ${d.termsVersion ?? null}, ${d.termsAcceptedAt ?? null},
+          ${termos.versao}, ${termos.quando},
           ${d.isNonRunner ?? false}, ${d.isNonRunner ? new Date().toISOString() : null},
           ${d.entryPendingReason || null}, ${d.clientPresence || null}, ${d.entryType ?? 'full'}
         ) returning id, number`
 
+      await gravarAssinatura(tx, req.user.tid, jo.id, d)
       await syncJobServices(tx, req.user.tid, jo.id, req.user.sub, d.services)
 
       await audit(tx, req.user.tid, req.user.sub, 'reception.create', 'job_order', jo.id, {
@@ -533,8 +572,12 @@ export async function receptionRoutes(app: FastifyInstance) {
       receiverName: z.string().max(160).nullable().optional(),     // quem levantou, se não o dono
       kmExit: z.number().int().min(0).max(3_000_000).nullable().optional(),   // quilómetros à saída (a garantia conta daqui)
       today: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),            // o dia de hoje no relógio da oficina
+      forCustomer: z.unknown().optional(),                                  // (v135) o que a oficina escreve para a página do cliente
     }).safeParse(req.body || {})
     if (!body.success) return reply.code(400).send({ error: 'Dados inválidos. Confirma os quilómetros.' })
+    // O bloco «Para o cliente» é opcional. Se vier mal escrito, não se entrega nada: corrige-se primeiro.
+    const paraCliente = body.data.forCustomer == null ? null : ParaOCliente.safeParse(body.data.forCustomer)
+    if (paraCliente && !paraCliente.success) return reply.code(400).send({ error: ERRO_PARA_O_CLIENTE })
     // O dia da entrega é o da oficina (o servidor conta em UTC); aceita-se um dia de diferença, não mais.
     const agoraUtc = new Date().toISOString().slice(0, 10)
     const perto = (dia: string) => Math.abs(Date.parse(dia) - Date.parse(agoraUtc)) <= 86400000
@@ -588,9 +631,12 @@ export async function receptionRoutes(app: FastifyInstance) {
         updated_at = now()
         where id = ${joId}
         returning warranty_until::text as until, warranty_km_until as km_until, warranty_parts_until::text as parts_until`
+      // (v135) o resumo, as recomendações e o próximo serviço, para a página do cliente deste carro
+      const escreveu = paraCliente?.success ? await gravarParaOCliente(tx, req.user.tid, req.user.sub, joId, paraCliente.data) : false
       await audit(tx, req.user.tid, req.user.sub, 'reception.deliver', 'job_order', joId,
-        { comAssinatura: !!sigPath, receiver: body.data.receiverName ?? null, kmExit, garantiaAte: w?.until ?? null, garantiaKm: w?.km_until ?? null })
-      return reply.send({ ok: true, warranty: { until: w?.until ?? null, kmUntil: w?.km_until ?? null, partsUntil: w?.parts_until ?? null } })
+        { comAssinatura: !!sigPath, receiver: body.data.receiverName ?? null, kmExit, garantiaAte: w?.until ?? null, garantiaKm: w?.km_until ?? null,
+          ...(escreveu ? { paraOCliente: true } : {}) })
+      return reply.send({ ok: true, warranty: { until: w?.until ?? null, kmUntil: w?.km_until ?? null, partsUntil: w?.parts_until ?? null }, forCustomer: escreveu })
     })
   })
 
@@ -827,9 +873,10 @@ export async function receptionRoutes(app: FastifyInstance) {
       const { joId } = req.params
       return withTenant(req.user.tid, async (tx) => {
         const [jo] = await tx`select entry_pdf_path from job_orders where id = ${joId} and tenant_id = ${req.user.tid}`
-        let path = jo?.entry_pdf_path
+        if (!jo) return reply.code(404).send({ error: 'Entrada não encontrada' })
+        let path = jo.entry_pdf_path
         if (!path) {                                  // ainda não gerado — gera agora
-          try { path = await generateEntryPdf(req.user.tid, joId) }
+          try { path = await generateEntryPdf(req.user.tid, joId, enderecoDaApp(req)) }
           catch { return reply.code(500).send({ error: 'Falha ao gerar o PDF' }) }
         }
         const { data, error } = await supabase.storage.from(BUCKET).createSignedUrl(path, 3600)
@@ -845,7 +892,15 @@ export async function receptionRoutes(app: FastifyInstance) {
     const like = search ? `%${search}%` : null
     const sn = normPlate(search)
     const likeNorm = sn ? `%${sn}%` : null
+    const novo = await temM0106()
     return withTenant(req.user.tid, async (tx) => {
+      // (v134) É uma inspeção antes da compra quando o tipo de serviço escolhido tem essa marca, ou quando a inspeção
+      // já foi começada. Sem a migration 0106 ainda se reconhece pelo nome, como até aqui.
+      const temPpi = novo
+        ? tx`(exists(select 1 from job_services js join service_types st on st.id = js.service_type_id
+                     where js.job_order_id = jo.id and st.ppi_level is not null)
+              or exists(select 1 from ppi_inspections i where i.job_order_id = jo.id))`
+        : tx`exists(select 1 from job_services js where js.job_order_id = jo.id and js.type_name ilike '%PPI%')`
       const rows = await tx`
         select jo.id, jo.number, jo.status, jo.priority, jo.source,
                jo.km_entry, jo.received_at, jo.signed_at, jo.deletion_status,
@@ -859,8 +914,7 @@ export async function receptionRoutes(app: FastifyInstance) {
                            where s.job_order_id = jo.id), jo.updated_at)))) / 86400)::int as idle_days,
                (select count(*) from reception_photos rp
                 where rp.job_order_id = jo.id and rp.is_required = true) as req_photos,
-               exists(select 1 from job_services js where js.job_order_id = jo.id
-                      and js.type_name ilike '%PPI%') as has_ppi,
+               ${temPpi} as has_ppi,
                (select i.id from ppi_inspections i where i.job_order_id = jo.id limit 1) as ppi_id,
                (select i.status from ppi_inspections i where i.job_order_id = jo.id limit 1) as ppi_status,
                jo.deletion_reason,
