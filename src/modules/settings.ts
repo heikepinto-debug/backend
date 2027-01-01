@@ -13,8 +13,10 @@
 // ============================================================
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
-import { withTenant, audit, can, sql, bcrypt, forgetSession, supabase, temM0106, temM0107 } from '../lib/core.js'
+import { withTenant, audit, can, sql, bcrypt, forgetSession, supabase, temM0106, temM0107, temM0108, temM0109 } from '../lib/core.js'
 import { SHOP_BUCKET, garantirEspacoDaLoja, urlPublico } from '../lib/loja.js'
+import { MENSAGEM_DE_ORIGEM } from '../lib/lembretes.js'
+import { esquecerContaDosLembretes } from './reminders.js'
 
 function guard(perm: string) {
   return async (req: any, reply: any) => {
@@ -23,6 +25,22 @@ function guard(perm: string) {
   }
 }
 const senha = z.string().min(8, 'A senha tem de ter pelo menos 8 caracteres.').max(100)
+
+// (v137) OS LUGARES DA OFICINA: quantos utilizadores foram combinados (vazio = sem limite; é o fornecedor que o escreve,
+// na consola) e quantos acessos estão activos. Um acesso desactivado não ocupa lugar. O limite só impede CRIAR ou
+// REACTIVAR um acesso: quem já trabalha continua a entrar, mesmo que o número combinado desça abaixo dos que lá estão.
+// Com `trancar`, a linha da oficina fica presa até ao fim da transacção, para dois pedidos ao mesmo tempo não
+// passarem os dois pelo último lugar.
+async function lugares(tx: any, tid: string, trancar = false): Promise<{ limit: number | null; active: number }> {
+  let limit: number | null = null
+  if (await temM0109()) {
+    const [t] = trancar ? await tx`select user_limit from tenants where id = ${tid} for update` : await tx`select user_limit from tenants where id = ${tid}`
+    limit = t?.user_limit ?? null
+  }
+  const [c] = await tx`select count(*)::int as n from users where tenant_id = ${tid} and active = true`
+  return { limit, active: c?.n || 0 }
+}
+const SEM_LUGAR = (n: number) => `Esta oficina tem ${n} ${n === 1 ? 'utilizador combinado e ele já está ocupado' : 'utilizadores combinados e estão todos ocupados'}. Desactiva um acesso que já não é usado, ou pede mais um utilizador ao OficinaHub.`
 
 export async function settingsRoutes(app: FastifyInstance) {
 
@@ -39,7 +57,7 @@ export async function settingsRoutes(app: FastifyInstance) {
         select id, code, name, hierarchy_level, ('*' = any(permissions)) as is_owner
         from roles where tenant_id is null or tenant_id = ${req.user.tid}
         order by hierarchy_level, name`
-      return { users, roles, me: req.user.sub }
+      return { users, roles, me: req.user.sub, seats: await lugares(tx, req.user.tid) }
     })
   })
 
@@ -57,6 +75,8 @@ export async function settingsRoutes(app: FastifyInstance) {
     return withTenant(req.user.tid, async (tx) => {
       const [role] = await tx`select id, name from roles where id = ${d.roleId} and (tenant_id is null or tenant_id = ${req.user.tid})`
       if (!role) return reply.code(400).send({ error: 'Papel inválido.' })
+      const l = await lugares(tx, req.user.tid, true)
+      if (l.limit != null && l.active >= l.limit) return reply.code(409).send({ error: SEM_LUGAR(l.limit), code: 'user_limit', seats: l })
       const [u] = await tx`
         insert into users (tenant_id, email, full_name, phone, password_hash, must_change_password)
         values (${req.user.tid}, ${d.email}, ${d.fullName}, ${d.phone || null}, ${hash}, true) returning id`
@@ -77,6 +97,11 @@ export async function settingsRoutes(app: FastifyInstance) {
       const [u] = await tx`select id, full_name, active from users where id = ${id} and tenant_id = ${req.user.tid}`
       if (!u) return { code: 404, error: 'Pessoa não encontrada' }
       if (souEu && (d.active === false || d.roleId)) return { code: 409, error: 'Não podes mudar o teu próprio papel nem desactivar-te.' }
+      // (v137) voltar a activar um acesso ocupa um lugar
+      if (d.active === true && !u.active) {
+        const l = await lugares(tx, req.user.tid, true)
+        if (l.limit != null && l.active >= l.limit) return { code: 409, error: SEM_LUGAR(l.limit), extra: { code: 'user_limit', seats: l } }
+      }
       let papel: string | undefined
       if (d.roleId) {
         const [role] = await tx`select id, name from roles where id = ${d.roleId} and (tenant_id is null or tenant_id = ${req.user.tid})`
@@ -112,7 +137,7 @@ export async function settingsRoutes(app: FastifyInstance) {
       return { ok: true }
     })
     forgetSession(id)
-    if ((r as any).code) return reply.code((r as any).code).send({ error: (r as any).error })
+    if ((r as any).code) return reply.code((r as any).code).send({ error: (r as any).error, ...((r as any).extra || {}) })
     return reply.send(r)
   })
 
@@ -147,6 +172,19 @@ export async function settingsRoutes(app: FastifyInstance) {
         const [x] = await tx`select customer_page_on from tenants where id = ${req.user.tid}`
         t.customer_page_on = x?.customer_page_on !== false
       }
+      // (v136) a previsão da próxima revisão na página do cliente. Só existe depois da migration 0108.
+      if (t && await temM0108()) {
+        const [x] = await tx`select customer_forecast_on from tenants where id = ${req.user.tid}`
+        t.customer_forecast_on = x?.customer_forecast_on !== false
+      }
+      // (v137) as revisões a chegar: com quantos dias de antecedência, e a mensagem do lembrete (vazia = o texto de origem,
+      // que vai em `reminder_default` para se ver). Só existem depois da migration 0109.
+      if (t && await temM0109()) {
+        const [x] = await tx`select reminder_days, reminder_message from tenants where id = ${req.user.tid}`
+        t.reminder_days = Number(x?.reminder_days) || 21
+        t.reminder_message = x?.reminder_message || null
+        t.reminder_default = MENSAGEM_DE_ORIGEM
+      }
       return { workshop: t }
     })
   })
@@ -168,8 +206,15 @@ export async function settingsRoutes(app: FastifyInstance) {
       warrantyLaborKm: z.number().int().min(0).max(1_000_000).nullable().optional(),
       warrantyPartsMonths: z.number().int().min(0).max(240).nullable().optional(),
       customerPageOn: z.boolean().optional(),      // a página do cliente de cada carro (v135). Sem o campo, fica como está.
+      customerForecastOn: z.boolean().optional(),  // a previsão da próxima revisão na página do cliente (v136). Sem o campo, fica como está.
+      // (v137) as revisões a chegar. Sem os campos, fica como está; a mensagem vazia (ou nula) volta ao texto de origem.
+      reminderDays: z.number().int().min(3).max(90).optional(),
+      reminderMessage: z.string().max(600).nullable().optional(),
     }).safeParse(req.body)
-    if (!p.success) return reply.code(400).send({ error: 'Confirma o nome da oficina, a cor e os prazos de garantia.' })
+    if (!p.success) return reply.code(400).send({ error: p.error.issues.some(i => String(i.path[0]).startsWith('reminder'))
+      ? 'Confirma o lembrete da revisão: a antecedência vai de 3 a 90 dias e a mensagem leva até 600 letras.' : 'Confirma o nome da oficina, a cor e os prazos de garantia.' })
+    const lembrete = p.data.reminderMessage == null ? p.data.reminderMessage : p.data.reminderMessage.trim()
+    if (lembrete && lembrete.length < 20) return reply.code(400).send({ error: 'A mensagem do lembrete é curta de mais: escreve pelo menos 20 letras, ou deixa-a vazia para usar o texto de origem.' })
     const d = p.data
     return withTenant(req.user.tid, async (tx) => {
       const [cur] = await tx`select warranty_labor_days, warranty_labor_km, warranty_parts_months from tenants where id = ${req.user.tid}`
@@ -200,8 +245,30 @@ export async function settingsRoutes(app: FastifyInstance) {
           paginaMudou = d.customerPageOn
         }
       }
+      let previsaoMudou: boolean | null = null
+      if (d.customerForecastOn !== undefined && await temM0108()) {
+        const [antes] = await tx`select customer_forecast_on from tenants where id = ${req.user.tid}`
+        if (antes && antes.customer_forecast_on !== d.customerForecastOn) {
+          await tx`update tenants set customer_forecast_on = ${d.customerForecastOn} where id = ${req.user.tid}`
+          previsaoMudou = d.customerForecastOn
+        }
+      }
+      // (v137) as revisões a chegar: a antecedência e a mensagem
+      let lembreteMudou: any = null
+      if ((d.reminderDays !== undefined || lembrete !== undefined) && await temM0109()) {
+        const [antes] = await tx`select reminder_days, reminder_message from tenants where id = ${req.user.tid}`
+        const dias = d.reminderDays ?? antes?.reminder_days ?? 21
+        const texto = lembrete === undefined ? (antes?.reminder_message ?? null) : (lembrete || null)
+        if (antes && (antes.reminder_days !== dias || (antes.reminder_message ?? null) !== texto)) {
+          await tx`update tenants set reminder_days = ${dias}, reminder_message = ${texto} where id = ${req.user.tid}`
+          // no registo fica que mudou e para quantos dias; o texto da mensagem é da oficina e não se copia para lá
+          lembreteMudou = { dias, mensagemPropria: !!texto }
+          esquecerContaDosLembretes(req.user.tid)
+        }
+      }
       await audit(tx, req.user.tid, req.user.sub, 'settings.workshop', 'tenant', req.user.tid,
-        { nome: d.name, cor: d.brandColor, ...(paginaMudou === null ? {} : { paginaDoCliente: paginaMudou }) })
+        { nome: d.name, cor: d.brandColor, ...(paginaMudou === null ? {} : { paginaDoCliente: paginaMudou }), ...(previsaoMudou === null ? {} : { previsaoDaRevisao: previsaoMudou }),
+          ...(lembreteMudou === null ? {} : { lembreteDaRevisao: lembreteMudou }) })
       return reply.send({ ok: true })
     })
   })

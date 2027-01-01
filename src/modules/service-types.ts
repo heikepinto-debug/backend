@@ -8,7 +8,7 @@
 // ============================================================
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
-import { withTenant, audit, can, temM0106 } from '../lib/core.js'
+import { withTenant, audit, can, temM0106, temM0108 } from '../lib/core.js'
 
 function guard(perm: string) {
   return async (req: any, reply: any) => {
@@ -25,6 +25,7 @@ const TypeSchema = z.object({
   // (v134) duas marcas próprias, em vez de adivinhar pelo nome do serviço:
   ppiLevel: z.enum(['basic', 'standard', 'premium']).nullable().optional(),   // é uma inspeção antes da compra, e de que nível (nulo = não é)
   specialNotice: z.boolean().optional(),                                       // pede o aviso de serviço especial na assinatura
+  countsAsService: z.boolean().optional(),                                     // (v136) conta como revisão: é por estes que se prevê a próxima
   sortOrder: z.number().int().optional(),
 })
 
@@ -35,8 +36,10 @@ export async function serviceTypeRoutes(app: FastifyInstance) {
   app.get('/service-types', { preHandler: [guard('reception:read')] }, async (req: any) => {
     const all = req.query?.all === '1' || req.query?.all === 'true'
     const novo = await temM0106()      // sem a migration 0106 a lista sai sem as marcas, e a aplicação volta à regra do nome
+    const rev = await temM0108()       // (v136) a marca «conta como revisão» só existe depois da migration 0108
     return withTenant(req.user.tid, async (tx) => {
-      const marcas = novo ? tx`, ppi_level, special_notice` : tx``
+      // cada marca sai quando a migration dela existe (uma não depende da outra)
+      const marcas = novo ? (rev ? tx`, ppi_level, special_notice, counts_as_service` : tx`, ppi_level, special_notice`) : (rev ? tx`, counts_as_service` : tx``)
       const rows = all
         ? await tx`select id, name, client_presence, allows_quick_entry, skips_diagnosis${marcas}, sort_order, active
                    from service_types where tenant_id = ${req.user.tid}
@@ -68,6 +71,11 @@ export async function serviceTypeRoutes(app: FastifyInstance) {
         values (${req.user.tid}, ${d.name.trim()}, ${d.clientPresence}, ${d.allowsQuickEntry ?? false}, ${d.skipsDiagnosis ?? false},
                 ${d.sortOrder ?? prox}, ${req.user.sub})
         returning id, name, client_presence, allows_quick_entry, skips_diagnosis, sort_order, active`
+      // (v136) uma inspeção antes da compra nunca conta como revisão
+      if (d.countsAsService !== undefined && await temM0108()) {
+        const [x] = await tx`update service_types set counts_as_service = ${d.countsAsService && !d.ppiLevel} where id = ${t.id} and tenant_id = ${req.user.tid} returning counts_as_service`
+        t.counts_as_service = !!x?.counts_as_service
+      }
       await audit(tx, req.user.tid, req.user.sub, 'service_type.create', 'service_type', t.id, { name: d.name })
       return reply.send(t)
     })
@@ -95,6 +103,12 @@ export async function serviceTypeRoutes(app: FastifyInstance) {
       if (await temM0106()) {
         if (d.specialNotice !== undefined) await tx`update service_types set special_notice = ${d.specialNotice} where id = ${id} and tenant_id = ${req.user.tid}`
         if (d.ppiLevel !== undefined) await tx`update service_types set ppi_level = ${d.ppiLevel} where id = ${id} and tenant_id = ${req.user.tid}`
+      }
+      // (v136) conta como revisão. Uma inspeção antes da compra nunca conta: ao marcar um tipo como inspeção, a marca cai.
+      // (A coluna da inspeção é da migration 0106: só se olha para ela quando existe.)
+      if (await temM0108()) {
+        if (d.countsAsService !== undefined) await tx`update service_types set counts_as_service = ${d.countsAsService} where id = ${id} and tenant_id = ${req.user.tid}`
+        if (await temM0106()) await tx`update service_types set counts_as_service = false where id = ${id} and tenant_id = ${req.user.tid} and ppi_level is not null and counts_as_service`
       }
       await audit(tx, req.user.tid, req.user.sub, 'service_type.edit', 'service_type', id, { campos: Object.keys(d) })
       return reply.send({ ok: true })

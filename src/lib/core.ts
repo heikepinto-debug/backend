@@ -115,6 +115,49 @@ export async function temM0107(): Promise<boolean> {
   try { return await m0107AVer } finally { m0107AVer = null }
 }
 
+// ── A migration 0108 já foi aplicada? (v136) ─────────────────
+// A mesma regra: enquanto não estiver lá, não há previsão da próxima revisão nem marca «conta como revisão», e o
+// resto trabalha como antes. (O relatório das peças nos carros não precisa dela.)
+let m0108 = false, m0108Vista = 0, m0108AVer: Promise<boolean> | null = null
+export async function temM0108(): Promise<boolean> {
+  if (m0108) return true
+  if (m0108AVer) return m0108AVer
+  if (Date.now() - m0108Vista < 60_000) return false
+  m0108Vista = Date.now()
+  m0108AVer = (async () => {
+    try {
+      const [r] = await sql`select count(*)::int as n from information_schema.columns
+                            where table_schema = 'public' and ((table_name = 'service_types' and column_name = 'counts_as_service')
+                                                            or (table_name = 'tenants' and column_name = 'customer_forecast_on')
+                                                            or (table_name = 'vehicles' and column_name = 'next_service_set_at'))`
+      m0108 = r?.n === 3
+    } catch { /* base em baixo: fica como estava */ }
+    return m0108
+  })()
+  try { return await m0108AVer } finally { m0108AVer = null }
+}
+
+// ── A migration 0109 já foi aplicada? (v137) ─────────────────
+// A mesma regra: enquanto não estiver lá, não há lista de revisões a chegar nem limite de utilizadores, e o resto
+// trabalha como antes.
+let m0109 = false, m0109Vista = 0, m0109AVer: Promise<boolean> | null = null
+export async function temM0109(): Promise<boolean> {
+  if (m0109) return true
+  if (m0109AVer) return m0109AVer
+  if (Date.now() - m0109Vista < 60_000) return false
+  m0109Vista = Date.now()
+  m0109AVer = (async () => {
+    try {
+      const [r] = await sql`select (select count(*)::int from information_schema.columns
+                                    where table_schema = 'public' and table_name = 'tenants' and column_name in ('user_limit', 'reminder_days', 'reminder_message')) as n,
+                                   to_regclass('public.service_reminders') is not null as registo`
+      m0109 = r?.n === 3 && r?.registo === true
+    } catch { /* base em baixo: fica como estava */ }
+    return m0109
+  })()
+  try { return await m0109AVer } finally { m0109AVer = null }
+}
+
 // ── Quem faz o pedido (v135) ─────────────────────────────────
 // Os limites de pedidos por minuto contam por endereço. Atrás do encaminhador da plataforma onde o servidor corre,
 // o endereço da ligação é o do encaminhador (o mesmo para toda a gente): o do visitante vem no cabeçalho que a

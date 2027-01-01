@@ -16,7 +16,7 @@
 // ============================================================
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
-import { sql, audit, bcrypt, temM0106, fusoValido, FUSO_PADRAO, forgetSession, esquecerFuso } from '../lib/core.js'
+import { sql, audit, bcrypt, temM0106, temM0108, temM0109, fusoValido, FUSO_PADRAO, forgetSession, esquecerFuso } from '../lib/core.js'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -32,10 +32,14 @@ function superGuard() {
 export async function adminRoutes(app: FastifyInstance) {
 
   // Listar oficinas (para o painel do super-admin).
+  // (v137) `active_users` são os acessos activos (os que ocupam lugar); `user_limit` é o número de utilizadores combinado
+  // para a oficina (vazio = sem limite), e só vem depois da migration 0109.
   app.get('/admin/workshops', { preHandler: [superGuard()] }, async (req: any) => {
+    const limite = (await temM0109()) ? sql`t.user_limit,` : sql``
     const rows = await sql`
-      select t.id, t.slug, t.name, t.country, t.currency, t.active, t.created_at,
+      select t.id, t.slug, t.name, t.country, t.currency, t.active, t.created_at, ${limite}
              (select count(*) from users u where u.tenant_id = t.id) as users,
+             (select count(*)::int from users u where u.tenant_id = t.id and u.active) as active_users,
              (select full_name from users u where u.tenant_id = t.id order by created_at limit 1) as owner_name,
              (select email from users u where u.tenant_id = t.id order by created_at limit 1) as owner_email
       from tenants t order by t.created_at desc`
@@ -60,6 +64,7 @@ export async function adminRoutes(app: FastifyInstance) {
       // (v134) provisória: o dono é obrigado a escolher a sua no primeiro acesso
       ownerPassword: z.string().min(8, 'A senha do dono tem de ter pelo menos 8 caracteres.').max(100),
       timezone: z.string().max(60).optional(),      // fuso horário da oficina; por omissão, Africa/Maputo
+      userLimit: z.number().int().min(1).max(500).nullable().optional(),      // (v137) utilizadores combinados; vazio = sem limite
     }).safeParse(req.body)
     if (!b.success) return reply.code(400).send({ error: b.error.issues[0]?.message || 'Dados inválidos' })
     const d = b.data
@@ -83,6 +88,7 @@ export async function adminRoutes(app: FastifyInstance) {
           returning id`
         const tid = tenant.id
         if (novo) await tx`update tenants set timezone = ${d.timezone || FUSO_PADRAO} where id = ${tid}`
+        if (d.userLimit != null && await temM0109()) await tx`update tenants set user_limit = ${d.userLimit} where id = ${tid}`
 
         // 2) Dono da oficina (owner). A senha que o fornecedor lhe dá é provisória.
         const hash = await bcrypt.hash(d.ownerPassword, 12)
@@ -104,6 +110,10 @@ export async function adminRoutes(app: FastifyInstance) {
           insert into service_types (tenant_id, name, client_presence, sort_order)
           select ${tid}, name, client_presence, sort_order from service_type_defaults
           on conflict do nothing`
+        // (v136) e com a marca «conta como revisão» nos tipos que a lista de partida tiver marcados
+        if (await temM0108()) await tx`
+          update service_types st set counts_as_service = true
+          from service_type_defaults d where st.tenant_id = ${tid} and st.name = d.name and d.counts_as_service ${novo ? tx`and st.ppi_level is null` : tx``}`
 
         // 4) Departamentos genéricos: Oficina e Loja (SEM Remaps).
         await tx`
@@ -204,6 +214,21 @@ export async function adminRoutes(app: FastifyInstance) {
     // o estado de cada sessão fica em memória meio minuto: esquece-se já, para o desligar valer no pedido seguinte
     for (const u of await sql`select id from users where tenant_id = ${id}`) forgetSession(u.id)
     return reply.send({ ok: true })
+  })
+
+  // (v137) O número de utilizadores combinado para uma oficina (vazio = sem limite). O limite só impede criar ou
+  // reactivar acessos: pôr um número abaixo dos que já lá estão não tira ninguém, só não deixa entrar mais.
+  app.post('/admin/workshops/:id/user-limit', { preHandler: [superGuard()] }, async (req: any, reply) => {
+    const b = z.object({ userLimit: z.number().int().min(1).max(500).nullable() }).safeParse(req.body)
+    if (!b.success) return reply.code(400).send({ error: 'Escreve um número de utilizadores entre 1 e 500, ou deixa vazio para não haver limite.' })
+    const id = String(req.params.id || '')
+    if (!UUID.test(id)) return reply.code(404).send({ error: 'Oficina não encontrada' })
+    if (!(await temM0109())) return reply.code(503).send({ error: 'O limite de utilizadores ainda não existe na base de dados: falta aplicar a migration 0109.' })
+    const r = await sql`update tenants set user_limit = ${b.data.userLimit} where id = ${id} returning id`
+    if (!r.length) return reply.code(404).send({ error: 'Oficina não encontrada' })
+    const [c] = await sql`select count(*)::int as n from users where tenant_id = ${id} and active`
+    await audit(sql, id, req.user.sub, 'workshop.user_limit', 'tenant', id, { limite: b.data.userLimit })
+    return reply.send({ ok: true, userLimit: b.data.userLimit, activeUsers: c?.n || 0 })
   })
 
   // (v134) Dar uma senha nova ao dono de uma oficina que a perdeu. Dentro de cada oficina é o dono que dá senha nova

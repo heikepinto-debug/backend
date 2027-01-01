@@ -13,6 +13,7 @@ import { expirarMarcacoes } from '../lib/marcacoes.js'
 import { stockPorVer } from '../lib/stock.js'
 import { seHouverIdas } from './handover.js'
 import { seHouverEncomendas, DIAS_PARADA } from '../lib/encomendas.js'
+import { porLembrar } from './reminders.js'
 
 export async function todayRoutes(app: FastifyInstance) {
   app.get('/today', async (req: any, reply) => {
@@ -150,6 +151,9 @@ export async function todayRoutes(app: FastifyInstance) {
         const nMarc = (b?.bookings || 0) + (l?.n || 0)
         if (nMarc) needs.push({ key: 'bookings', count: nMarc, cars: [] })
         if (b?.drafts) needs.push({ key: 'drafts', count: b.drafts, cars: [] })
+        // (v137) revisões a chegar, por lembrar ao cliente. Se a conta falhar, o «Hoje» abre na mesma, sem este aviso.
+        // (corre num ponto de salvaguarda: um erro aqui não estraga o resto da transacção)
+        try { const n = await (tx as any).savepoint((sp: any) => porLembrar(sp, tid)); if (n) needs.push({ key: 'service_reminders', count: n, cars: [] }) } catch { /* fica sem o aviso */ }
       }
 
       // Os meus serviços por fazer (quem está atribuído ao trabalho).

@@ -365,72 +365,165 @@ export async function stockRoutes(app: FastifyInstance) {
     })
   })
 
-  // ── O que saiu do stock para os carros (só o dono) ──────────
-  // Uma linha por peça do stock que está num carro: para onde foi, quem a tirou e se foi cobrada.
-  //   attention  há alguma coisa para resolver e o carro ainda cá está:
-  //                sem_preco        a peça não tem preço no orçamento
-  //                nao_feito        o serviço foi dado como não feito (a peça não entra na conta)
-  //                depois_de_pago   juntou-se depois de o pagamento estar confirmado
-  //   state      quando não há nada para resolver:
-  //                pago | por_cobrar | oferta (a zero no orçamento) |
-  //                nao_cobrada      o carro já saiu (ou foi arquivado) com uma das situações de cima: saiu e não se cobrou
-  //   extra      juntou-se depois de o orçamento estar aprovado (não estava no que o cliente aprovou)
-  //   value      o preço da linha; sem preço, quantidade × preço de venda do artigo hoje
-  app.get('/stock/outputs', { preHandler: [guard('pricing:manage')] }, async (req: any) => {
-    const tid = req.user.tid
-    const dias = Math.min(Math.max(parseInt(String(req.query?.days || '90'), 10) || 90, 1), 730)
-    return withTenant(tid, async (tx) => {
-      const rows = await tx`
-        select i.id, i.label, i.qty, i.unit, i.unit_price, i.price, i.created_at, si.id as item_id, si.sku, si.cost, si.sale_price,
-               s.type_name, s.status as svc_status,
-               jo.id as jo_id, jo.number, jo.status as jo_status, jo.payment_status, jo.paid_at, v.plate, v.brand, v.model, u.full_name as by_name
-        from job_service_items i
-        join job_services s on s.id = i.job_service_id
-        join job_orders jo on jo.id = s.job_order_id
-        join stock_items si on si.id = i.stock_item_id
-        left join vehicles v on v.id = jo.vehicle_id
-        left join users u on u.id = i.created_by
-        where i.tenant_id = ${tid} and i.created_at >= now() - make_interval(days => ${dias})
-        order by i.created_at desc limit 600`
-      const carros = [...new Set(rows.map((r: any) => r.jo_id))] as string[]
-      // o que o cliente aprovou em cada carro: as linhas da última versão aprovada do orçamento
-      const aprovadas = new Map<string, Set<string>>()
-      if (carros.length) {
-        const qs = await tx`select distinct on (job_order_id) job_order_id, snapshot from job_quotes
-                            where tenant_id = ${tid} and job_order_id = any(${carros}) and status = 'approved' order by job_order_id, version desc`
-        for (const q of qs) {
-          const snap = typeof q.snapshot === 'string' ? JSON.parse(q.snapshot) : q.snapshot
-          aprovadas.set(q.job_order_id, new Set((snap?.items || []).map((x: any) => x.id)))
-        }
+  // ── PEÇAS NOS CARROS: para onde foi cada peça (v127 «O que saiu»; alargado no v136) ──
+  // Pedido do dono (30 Dez 2026): «como é que sabemos para onde cada peça foi? … como eu sei que o sensor de ABS ou o
+  // óleo foi para o carro X? Não tenho esses reports».
+  // Uma linha por peça que está num carro: que peça, quanto, em que carro e serviço, quem a pôs lá e quando.
+  //   ?days=N|all   o período (por omissão 90 dias)
+  //   ?q=…          procura por peça, referência, matrícula, carro, serviço ou pessoa (sem olhar a acentos); pelo número da
+  //                 entrada, escrevendo-o como ele é («JO-2026-0012»)
+  //   ?source=      (vazio)  só as peças que saíram do stock: é o que as aplicações anteriores ao v136 pedem
+  //                 all      também as escritas à mão (compradas para o carro: não saíram do stock)
+  //                 stock | bought
+  // QUEM VÊ O QUÊ
+  //   stock:read E reception:read (o gerente)   a lista SEM dinheiro nenhum: nem preços, nem valores, nem custo, nem totais,
+  //                            nem situação. Só stock:read (o vendedor) não chega: não vê carros, não vê as peças dos carros.
+  //   pricing:manage (o dono)  mais o preço de cada linha, a situação e a conta do que saiu do stock:
+  //     attention  há alguma coisa para resolver e o carro ainda cá está:
+  //                  sem_preco        a peça não tem preço no orçamento
+  //                  nao_feito        o serviço foi dado como não feito (a peça não entra na conta)
+  //                  depois_de_pago   juntou-se depois de o pagamento estar confirmado
+  //     state      quando não há nada para resolver:
+  //                  pago | por_cobrar | oferta (a zero no orçamento) |
+  //                  nao_cobrada      o carro já saiu (ou foi arquivado) com uma das situações de cima: saiu e não se cobrou
+  //     extra      juntou-se depois de o orçamento estar aprovado (não estava no que o cliente aprovou)
+  //     value      o preço da linha; sem preço, quantidade × preço de venda do artigo hoje
+  //   A situação e a conta são só das peças do stock: uma peça escrita à mão não saiu de lado nenhum.
+  //   PARA TODOS (não é dinheiro): `notDone` diz que o serviço dessa peça foi dado como não feito, e `car.status` diz se
+  //   o carro foi arquivado: a peça está escrita no carro, mas o trabalho não se fez.
+  type FiltroPecas = { dias: number | null; pat: string[]; origem: '' | 'stock' | 'bought'; limite: number }
+  const filtroDasPecas = (qs: any, limite: number): FiltroPecas & { antiga: boolean } => {
+    const tudo = String(qs?.days || '') === 'all'
+    const dias = tudo ? null : Math.min(Math.max(parseInt(String(qs?.days || '90'), 10) || 90, 1), 730)
+    const src = String(qs?.source || '')
+    // sem «source», responde-se como antes do v136 (só as do stock): é o que uma aplicação antiga, ainda aberta, espera
+    return { dias, pat: padroes(String(qs?.q || '').slice(0, 80)), origem: src === 'all' ? '' : src === 'bought' ? 'bought' : 'stock', limite, antiga: !src }
+  }
+  async function pecasNosCarros(tx: any, tid: string, f: FiltroPecas) {
+    // Cada palavra da procura tem de aparecer na peça, na referência, na matrícula, no carro, no serviço ou em quem a pôs.
+    // No número da entrada só se procura quando a palavra começa por «JO»: senão, quem escrevesse «202» (um bocado de
+    // uma matrícula) apanhava todas as entradas de 2026, que se chamam «JO-2026-…».
+    const palavra = (p: string) => tx`and (unaccent(i.label || ' ' || coalesce(si.sku, '') || ' ' || coalesce(si.sku_norm, '') || ' ' || coalesce(v.plate, '') || ' ' || coalesce(v.plate_norm, '')
+                                          || ' ' || coalesce(v.brand, '') || ' ' || coalesce(v.model, '') || ' ' || coalesce(s.type_name, '') || ' ' || coalesce(u.full_name, '')) ilike unaccent(${p})
+                                          ${/^%jo/i.test(p) ? tx`or jo.number ilike ${p}` : tx``})`
+    const rows = await tx`
+      select i.id, i.label, i.qty, i.unit, i.unit_price, i.price, i.created_at, i.stock_item_id, si.sku, si.cost, si.sale_price,
+             s.type_name, s.status as svc_status,
+             jo.id as jo_id, jo.number, jo.status as jo_status, jo.payment_status, jo.paid_at, v.plate, v.brand, v.model, u.full_name as by_name
+      from job_service_items i
+      join job_services s on s.id = i.job_service_id
+      join job_orders jo on jo.id = s.job_order_id
+      left join stock_items si on si.id = i.stock_item_id
+      left join vehicles v on v.id = jo.vehicle_id
+      left join users u on u.id = i.created_by
+      where i.tenant_id = ${tid}
+        ${f.dias == null ? tx`` : tx`and i.created_at >= now() - make_interval(days => ${f.dias})`}
+        ${f.origem === 'stock' ? tx`and i.stock_item_id is not null` : f.origem === 'bought' ? tx`and i.stock_item_id is null` : tx``}
+        ${f.pat.map(palavra).reduce((a: any, b: any) => tx`${a} ${b}`, tx``)}
+      order by i.created_at desc, i.id limit ${f.limite + 1}`
+    const cortada = rows.length > f.limite
+    const linhas: any[] = rows.slice(0, f.limite)
+    const carros = [...new Set(linhas.filter((r: any) => r.stock_item_id).map((r: any) => r.jo_id))] as string[]
+    // o que o cliente aprovou em cada carro: as linhas da última versão aprovada do orçamento
+    const aprovadas = new Map<string, Set<string>>()
+    if (carros.length) {
+      const qs = await tx`select distinct on (job_order_id) job_order_id, snapshot from job_quotes
+                          where tenant_id = ${tid} and job_order_id = any(${carros}) and status = 'approved' order by job_order_id, version desc`
+      for (const q of qs) {
+        const snap = typeof q.snapshot === 'string' ? JSON.parse(q.snapshot) : q.snapshot
+        aprovadas.set(q.job_order_id, new Set((snap?.items || []).map((x: any) => x.id)))
       }
-      const pago = new Map<string, boolean>()
-      for (const c of carros) { const p = await pagamentoDoCarro(tx, tid, c); pago.set(c, !!p?.quitado) }
-      const t = { taken: 0, paid: 0, toCharge: 0, notCharged: 0, offered: 0, cost: 0, attention: 0 }
-      const out = rows.map((r: any) => {
-        const preco = r.price == null ? null : Number(r.price), q = n3(r.qty), quitado = !!pago.get(r.jo_id)
-        const valor = preco != null ? preco : n2(q * (Number(r.sale_price) || 0))
-        const ca = ['delivered', 'cancelled'].includes(r.jo_status)            // o carro já não está cá
-        const ap = aprovadas.get(r.jo_id)
-        let problema: string | null = null
-        if (r.jo_status === 'cancelled') problema = 'arquivado'
-        else if (r.svc_status === 'not_done') problema = 'nao_feito'
-        else if (preco == null) problema = 'sem_preco'
-        else if (r.payment_status === 'paid' && r.paid_at && new Date(r.created_at) > new Date(r.paid_at)) problema = 'depois_de_pago'
-        const attention = problema && !ca ? problema : null
-        const state = attention ? null : problema ? 'nao_cobrada' : preco === 0 ? 'oferta' : quitado ? 'pago' : 'por_cobrar'
-        t.taken = n2(t.taken + valor); t.cost = n2(t.cost + q * (Number(r.cost) || 0))
-        if (attention) t.attention++
-        else if (state === 'pago') t.paid = n2(t.paid + valor)
-        else if (state === 'por_cobrar') t.toCharge = n2(t.toCharge + valor)
-        else if (state === 'nao_cobrada') t.notCharged = n2(t.notCharged + valor)
-        else if (state === 'oferta') t.offered = n2(t.offered + n2(q * (Number(r.sale_price) || 0)))
-        return { id: r.id, itemId: r.item_id, sku: r.sku, label: r.label, qty: q, unit: r.unit, unitPrice: numOuNull(r.unit_price), price: preco, value: valor,
-                 at: r.created_at, by: r.by_name, service: r.type_name,
-                 car: { id: r.jo_id, number: r.number, plate: r.plate, name: [r.brand, r.model].filter(Boolean).join(' '), status: r.jo_status },
-                 attention, state, reason: state === 'nao_cobrada' ? problema : null, extra: !problema && !!ap && !ap.has(r.id) }
-      })
-      return { days: dias, rows: out, totals: t, truncated: rows.length >= 600 }
+    }
+    const pago = new Map<string, boolean>()
+    for (const c of carros) { const p = await pagamentoDoCarro(tx, tid, c); pago.set(c, !!p?.quitado) }
+    const t = { taken: 0, paid: 0, toCharge: 0, notCharged: 0, offered: 0, cost: 0, attention: 0 }
+    const out = linhas.map((r: any) => {
+      const doStock = !!r.stock_item_id
+      const preco = r.price == null ? null : Number(r.price), q = r.qty == null ? null : n3(r.qty)
+      const base = { id: r.id, itemId: r.stock_item_id || null, sku: r.sku || null, label: r.label, qty: q, unit: r.unit, fromStock: doStock,
+                     at: r.created_at, by: r.by_name, service: r.type_name, notDone: r.svc_status === 'not_done',
+                     car: { id: r.jo_id, number: r.number, plate: r.plate, name: [r.brand, r.model].filter(Boolean).join(' '), status: r.jo_status } }
+      if (!doStock) return { ...base, unitPrice: numOuNull(r.unit_price), price: preco, value: preco, attention: null, state: null, reason: null, extra: false }
+      const quitado = !!pago.get(r.jo_id), qn = q ?? 0
+      const valor = preco != null ? preco : n2(qn * (Number(r.sale_price) || 0))
+      const ca = ['delivered', 'cancelled'].includes(r.jo_status)            // o carro já não está cá
+      const ap = aprovadas.get(r.jo_id)
+      let problema: string | null = null
+      if (r.jo_status === 'cancelled') problema = 'arquivado'
+      else if (r.svc_status === 'not_done') problema = 'nao_feito'
+      else if (preco == null) problema = 'sem_preco'
+      else if (r.payment_status === 'paid' && r.paid_at && new Date(r.created_at) > new Date(r.paid_at)) problema = 'depois_de_pago'
+      const attention = problema && !ca ? problema : null
+      const state = attention ? null : problema ? 'nao_cobrada' : preco === 0 ? 'oferta' : quitado ? 'pago' : 'por_cobrar'
+      t.taken = n2(t.taken + valor); t.cost = n2(t.cost + qn * (Number(r.cost) || 0))
+      if (attention) t.attention++
+      else if (state === 'pago') t.paid = n2(t.paid + valor)
+      else if (state === 'por_cobrar') t.toCharge = n2(t.toCharge + valor)
+      else if (state === 'nao_cobrada') t.notCharged = n2(t.notCharged + valor)
+      else if (state === 'oferta') t.offered = n2(t.offered + n2(qn * (Number(r.sale_price) || 0)))
+      return { ...base, unitPrice: numOuNull(r.unit_price), price: preco, value: valor, attention, state, reason: state === 'nao_cobrada' ? problema : null, extra: !problema && !!ap && !ap.has(r.id) }
     })
+    return { rows: out, totals: t, truncated: cortada }
+  }
+  // o que vai para quem não vê dinheiro: a peça, o carro, quem e quando
+  const semDinheiro = (r: any) => ({ id: r.id, itemId: r.itemId, sku: r.sku, label: r.label, qty: r.qty, unit: r.unit, fromStock: r.fromStock, at: r.at, by: r.by, service: r.service, notDone: r.notDone, car: r.car })
+
+  // Quem não vê carros (o perfil «Vendedor», que só trata do stock e da loja) não vê esta lista: ela é sobre os carros.
+  app.get('/stock/outputs', { preHandler: [guard('stock:read'), guard('reception:read')] }, async (req: any) => {
+    const tid = req.user.tid, dono = can(req.user.perms, 'pricing:manage')
+    const f = filtroDasPecas(req.query, 600)
+    return withTenant(tid, async (tx) => {
+      const r = await pecasNosCarros(tx, tid, f)
+      const n = { stock: r.rows.filter((x: any) => x.fromStock).length, bought: r.rows.filter((x: any) => !x.fromStock).length }
+      if (!dono) return { days: f.dias, all: f.dias == null, rows: r.rows.map(semDinheiro), totals: null, truncated: r.truncated, counts: n, canCost: false }
+      return { days: f.dias, all: f.dias == null, rows: r.rows, totals: r.totals, truncated: r.truncated, counts: n, canCost: true }
+    })
+  })
+
+  // A mesma lista em folha de Excel (só o dono): o servidor arruma a folha e o browser escreve o ficheiro, como no relatório do
+  // mês. O servidor não guarda cópia. No registo de acções fica só QUEM exportou e com que filtro, nunca valores.
+  //   ?at=AAAA-MM-DDTHH:MM   o relógio de quem pede (para a folha dizer quando foi tirada)
+  app.get('/stock/outputs/export', { preHandler: [guard('pricing:manage')] }, async (req: any) => {
+    const tid = req.user.tid, qs = req.query || {}
+    const f = filtroDasPecas({ ...qs, source: qs.source || 'all' }, 5000)
+    const agora = Date.now()
+    const local = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(qs.at || '') ? Date.parse(qs.at + ':00Z') : NaN
+    const offMin = !isNaN(local) && Math.abs(local - agora) <= 26 * 3600e3 ? Math.round((local - agora) / 60000 / 15) * 15 : null
+    const naHora = (d: any) => new Date(new Date(d).getTime() + (offMin || 0) * 60000).toISOString()
+    const relogio = naHora(agora), hoje = relogio.slice(0, 10)
+    const at = `${hoje.slice(8, 10)}/${hoje.slice(5, 7)}/${hoje.slice(0, 4)} às ${relogio.slice(11, 16)}${offMin == null ? ' (hora UTC)' : ''}`
+    const { r, oficina } = await withTenant(tid, async (tx) => {
+      const [t] = await tx`select name from tenants where id = ${tid}`
+      const r = await pecasNosCarros(tx, tid, f)
+      await audit(tx, tid, req.user.sub, 'stock.parts_export', 'tenant', tid, { periodo: f.dias == null ? 'tudo' : `${f.dias} dias`, origem: f.origem || 'todas', comProcura: f.pat.length > 0, linhas: r.rows.length })
+      return { r, oficina: t?.name || 'Oficina' }
+    })
+    const SIT: Record<string, string> = { pago: 'Paga', por_cobrar: 'Por cobrar', oferta: 'Oferta', nao_cobrada: 'Não cobrada' }
+    const VER: Record<string, string> = { sem_preco: 'Para ver: sem preço no orçamento', nao_feito: 'Para ver: o serviço foi dado como não feito', depois_de_pago: 'Para ver: junta depois do pagamento', arquivado: 'Para ver: o carro foi arquivado' }
+    const cols = [
+      { t: 'Dia', tipo: 'data', x: 11 }, { t: 'Hora', tipo: 'texto', x: 6 }, { t: 'Peça', tipo: 'texto', x: 34 }, { t: 'Referência', tipo: 'texto', x: 16 },
+      { t: 'Quantidade', tipo: 'valor', x: 11 }, { t: 'Unidade', tipo: 'texto', x: 8 }, { t: 'Origem', tipo: 'texto', x: 14 },
+      { t: 'Matrícula', tipo: 'texto', x: 12 }, { t: 'Carro', tipo: 'texto', x: 20 }, { t: 'Entrada', tipo: 'texto', x: 13 }, { t: 'Serviço', tipo: 'texto', x: 24 },
+      { t: 'Quem pôs', tipo: 'texto', x: 18 }, { t: 'Preço unitário', tipo: 'valor', x: 13 }, { t: 'Valor', tipo: 'valor', x: 13 }, { t: 'Situação', tipo: 'texto', x: 30 },
+    ]
+    const rows = r.rows.map((x: any) => {
+      const h = naHora(x.at)
+      return [h.slice(0, 10), h.slice(11, 16), x.label, x.sku || '', x.qty, x.unit || '', x.fromStock ? 'Do stock' : 'Fora do stock',
+              x.car.plate || '', x.car.name || '', x.car.number || '', x.service || '', x.by || '',
+              x.unitPrice, x.fromStock ? x.value : x.price,
+              x.fromStock ? (x.attention ? VER[x.attention] : SIT[x.state] || '') : x.car.status === 'cancelled' ? 'O carro foi arquivado' : x.notDone ? 'O serviço foi dado como não feito' : '']
+    })
+    const periodo = f.dias == null ? 'desde sempre' : f.dias === 1 ? 'do último dia' : `dos últimos ${f.dias} dias`
+    const notas = [
+      '«Fora do stock» são as peças escritas à mão no carro (compradas para ele): não saíram do stock. A situação (paga, por cobrar) só se mostra nas peças do stock.',
+      'Os valores são sem IVA. Numa peça do stock sem preço no orçamento, o valor é a quantidade pelo preço de venda de hoje.',
+      ...(r.truncated ? ['Estão aqui as 5000 linhas mais recentes desta escolha. Para as restantes, encurta o período ou usa a procura.'] : []),
+    ]
+    return {
+      meta: { workshop: { name: oficina }, at, by: String(req.user.name || 'o dono'), aviso: `Peças ${periodo}${f.pat.length ? `, com a procura «${String(qs.q || '').trim().slice(0, 80)}»` : ''}.`,
+              fileBase: `pecas-nos-carros-${hoje}`, linhas: rows.length },
+      folhas: [{ nome: 'Peças nos carros', titulo: 'Peças nos carros', cols, rows, total: null, notas }],
+    }
   })
 
   // ── PEÇAS NO CARRO ──────────────────────────────────────────

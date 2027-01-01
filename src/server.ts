@@ -32,6 +32,7 @@ import { shopAdminRoutes, shopApiRoutes } from './modules/shop.js'
 import { shopOrderRoutes } from './modules/shop-orders.js'
 import { handoverRoutes } from './modules/handover.js'
 import { garageRoutes } from './modules/garage.js'
+import { reminderRoutes } from './modules/reminders.js'
 import { siteRoutes } from './modules/site.js'
 import { demoRoutes } from './modules/demo.js'
 import { sql, quemPede, pedidoInterno } from './lib/core.js'
@@ -109,6 +110,7 @@ await app.register(shopAdminRoutes, { prefix: '/api/v1' })
 await app.register(shopOrderRoutes, { prefix: '/api/v1' })       // as encomendas da loja, do lado da oficina
 await app.register(handoverRoutes, { prefix: '/api/v1' })       // o carro num fornecedor: como foi deixado e como voltou
 await app.register(garageRoutes, { prefix: '/api/v1' })         // a página do cliente de cada carro (v135)
+await app.register(reminderRoutes, { prefix: '/api/v1' })       // revisões a chegar: lembrar o cliente (v137)
 await app.register(siteRoutes, { prefix: '/api/v1' })           // os pedidos de demonstração que chegam pelo site (v135)
 await app.register(demoRoutes, { prefix: '/api/v1' })           // a oficina de exemplo e os exemplos do site (v135)
 await app.register(shopApiRoutes, { prefix: '/api/v1/shop' })      // o servidor da loja online, com a chave da oficina

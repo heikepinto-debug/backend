@@ -20,7 +20,8 @@ import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { randomBytes } from 'node:crypto'
 import QRCode from 'qrcode'
-import { sql, withTenant, audit, can, temM0107, enderecoDaApp, fusoDe } from '../lib/core.js'
+import { sql, withTenant, audit, can, temM0107, temM0108, enderecoDaApp, fusoDe } from '../lib/core.js'
+import { prever, chegadaAosKm, type Leitura, type Revisao, type Previsao } from '../lib/previsao.js'
 import { exemploDoSite } from './demo.js'
 
 function guard(perm: string) {
@@ -141,6 +142,8 @@ export async function gravarParaOCliente(tx: any, tid: string, userId: string, j
       await tx`update vehicles set next_service_date = null, next_service_km = null, next_service_note = null where id = ${p.vehicleId} and tenant_id = ${tid}`
     }
     await tx`update vehicles set next_service_customer_id = ${p.customerId} where id = ${p.vehicleId} and tenant_id = ${tid}`
+    // (v136) quando foi escrito: o que se escreve antes de uma revisão deixa de valer depois de ela ser entregue
+    if (await temM0108()) await tx`update vehicles set next_service_set_at = now() where id = ${p.vehicleId} and tenant_id = ${tid}`
     if (d.nextServiceDate !== undefined) await tx`update vehicles set next_service_date = ${d.nextServiceDate || null} where id = ${p.vehicleId} and tenant_id = ${tid}`
     if (d.nextServiceKm !== undefined) await tx`update vehicles set next_service_km = ${d.nextServiceKm ?? null} where id = ${p.vehicleId} and tenant_id = ${tid}`
     if (d.nextServiceNote !== undefined) await tx`update vehicles set next_service_note = ${d.nextServiceNote || null} where id = ${p.vehicleId} and tenant_id = ${tid}`
@@ -155,6 +158,88 @@ export async function gravarParaOCliente(tx: any, tid: string, userId: string, j
   }
   return true
 }
+
+// ── A PRÓXIMA REVISÃO PREVISTA (v136) ────────────────────────
+// O que a previsão precisa de saber de um carro: as leituras de quilómetros de todas as visitas do cliente actual e
+// as revisões entregues (as visitas com um serviço FEITO de um tipo marcado «conta como revisão»). As contas estão
+// em lib/previsao.ts. `aEntregar` é a visita que se está a entregar agora: se levar uma revisão, já conta, com a data
+// de hoje (é para a sugestão que a oficina vê ao escrever o próximo serviço).
+// `revistaEm` é quando foi entregue a última revisão: o próximo serviço escrito antes disso já foi cumprido.
+export type Historia = { leituras: Leitura[]; revisoes: Revisao[]; revistaEm: number | null }
+// O que se pede de cada visita para fazer estas contas (`jo` é a tabela job_orders).
+const colunasDaHistoria = (tx: any) => tx`
+  jo.id, jo.status, jo.received_at, jo.delivered_at, jo.created_at, jo.km_entry, jo.km_exit,
+  exists (select 1 from job_services s join service_types st on st.id = s.service_type_id and st.tenant_id = s.tenant_id
+          where s.job_order_id = jo.id and s.tenant_id = jo.tenant_id and st.counts_as_service and s.status = 'done') as rev_feita,
+  exists (select 1 from job_services s join service_types st on st.id = s.service_type_id and st.tenant_id = s.tenant_id
+          where s.job_order_id = jo.id and s.tenant_id = jo.tenant_id and st.counts_as_service and s.status <> 'not_done') as rev_prevista`
+// A história a partir das visitas do cliente actual (sem rascunhos, anuladas nem visitas que são só inspeção).
+function historiaDeVisitas(jos: any[], dia: (d: any) => string, aEntregar?: string | null): Historia {
+  const h: Historia = { leituras: [], revisoes: [], revistaEm: null }
+  const hoje = dia(new Date())
+  for (const j of jos) {
+    const entrou = dia(j.received_at || j.created_at)
+    if (j.km_entry != null) h.leituras.push({ dia: entrou, km: Number(j.km_entry) })
+    if (j.km_exit != null && j.delivered_at) h.leituras.push({ dia: dia(j.delivered_at), km: Number(j.km_exit) })
+    const km = j.km_exit ?? j.km_entry
+    if (j.status === 'delivered' && j.rev_feita) {
+      h.revisoes.push({ dia: dia(j.delivered_at || j.received_at || j.created_at), km: km != null ? Number(km) : null })
+      const t = new Date(j.delivered_at || j.received_at || j.created_at).getTime()
+      if (h.revistaEm == null || t > h.revistaEm) h.revistaEm = t
+    } else if (aEntregar && String(j.id) === String(aEntregar) && j.status !== 'delivered' && j.rev_prevista) {
+      h.revisoes.push({ dia: hoje, km: km != null ? Number(km) : null })
+    }
+  }
+  return h
+}
+async function historiaDoCarro(tx: any, tid: string, vehicleId: string, todos: string[], tz: string, aEntregar?: string | null): Promise<Historia> {
+  const dia = (d: any) => new Date(d).toLocaleDateString('en-CA', { timeZone: tz })
+  const jos = await tx`
+    select ${colunasDaHistoria(tx)}
+    from job_orders jo
+    where jo.tenant_id = ${tid} and jo.vehicle_id = ${vehicleId} and jo.customer_id in ${tx(todos)}
+      and jo.status not in ('draft', 'cancelled') and not ${soInspecao(tx)}
+    order by jo.received_at desc nulls last, jo.created_at desc limit 200`
+  return historiaDeVisitas(jos, dia, aEntregar)
+}
+
+// (v137) As mesmas contas para TODOS os carros de uma oficina de uma só vez (ou para um só, com `so`): é o que a lista
+// «Revisões a chegar» precisa. As regras são as da página do cliente, feitas aqui em memória sobre uma só pergunta à base:
+//   · o cliente actual de um carro é o da visita mais recente que não seja só uma inspeção;
+//   · contam as visitas dele e as de outras fichas com o mesmo telefone (os últimos 9 algarismos, sete no mínimo);
+//   · `naOficina` diz que o carro tem uma visita por entregar; `ultima` é a visita mais recente desse cliente.
+// Só entram carros com visitas nos últimos oito anos.
+export type DoCarro = { vehicleId: string; principal: string; todos: string[]; historia: Historia; naOficina: boolean; ultima: { joId: string; dia: string; km: number | null; em: number } }
+export async function historiasDaOficina(tx: any, tid: string, tz: string, so?: string | null): Promise<Map<string, DoCarro>> {
+  const dia = (d: any) => new Date(d).toLocaleDateString('en-CA', { timeZone: tz })
+  const linhas = await tx`
+    select jo.vehicle_id, jo.customer_id, ${telefone9(tx, tx`c.phone`)} as tel9, ${colunasDaHistoria(tx)}
+    from job_orders jo join customers c on c.id = jo.customer_id and c.tenant_id = jo.tenant_id
+    where jo.tenant_id = ${tid} and jo.vehicle_id is not null and jo.status not in ('draft', 'cancelled') and not ${soInspecao(tx)}
+      and jo.created_at > now() - interval '8 years'
+      ${so ? tx`and jo.vehicle_id = ${so}` : tx``}
+    order by jo.vehicle_id, jo.received_at desc nulls last, jo.created_at desc`
+  const porCarro = new Map<string, any[]>()
+  for (const l of linhas) { const k = String(l.vehicle_id); const a = porCarro.get(k); if (a) a.push(l); else porCarro.set(k, [l]) }
+  const out = new Map<string, DoCarro>()
+  for (const [vehicleId, visitas] of porCarro) {
+    const principal = String(visitas[0].customer_id), tel = String(visitas[0].tel9 || '')
+    const dele = visitas.filter((v: any) => String(v.customer_id) === principal || (tel.length >= 7 && String(v.tel9 || '') === tel)).slice(0, 200)
+    const u = dele[0]
+    out.set(vehicleId, {
+      vehicleId, principal, todos: [...new Set(dele.map((v: any) => String(v.customer_id)))],
+      historia: historiaDeVisitas(dele, dia), naOficina: dele.some((v: any) => v.status !== 'delivered'),
+      // `em`: o instante da última saída do carro (um lembrete feito antes dela era de outra revisão)
+      ultima: { joId: String(u.id), dia: dia(u.delivered_at || u.received_at || u.created_at), km: (u.km_exit ?? u.km_entry) != null ? Number(u.km_exit ?? u.km_entry) : null,
+                em: Math.max(...dele.map((v: any) => new Date(v.delivered_at || v.received_at || v.created_at).getTime())) },
+    })
+  }
+  return out
+}
+// O próximo serviço que a oficina escreveu já foi cumprido? (foi escrito antes de a última revisão ser entregue)
+export const jaCumprido = (escritoEm: any, h: Historia) => !!escritoEm && h.revistaEm != null && h.revistaEm > new Date(escritoEm).getTime() + 60_000
+// A previsão como vai para fora: o dia, os quilómetros e em que se baseia. Nunca leva valores nem nomes.
+const previsaoParaFora = (p: Previsao | null) => p ? { date: p.date, km: p.km, kmPerMonth: p.kmPerMonth, revisions: p.revisions, intervalKm: p.intervalKm, intervalDays: p.intervalDays, by: p.by } : null
 
 // Em que passo está um carro, dito para o cliente (os mesmos passos do ecrã «Hoje»).
 const passoDe = (r: any): string =>
@@ -219,13 +304,26 @@ async function paginaDoCarro(tx: any, tid: string, vehicleId: string) {
     select r.text, r.created_at from vehicle_recommendations r
     where r.tenant_id = ${tid} and r.vehicle_id = ${vehicleId} and r.customer_id in ${tx(todos)} and r.done_at is null order by r.created_at`
   const doCliente = !!v.next_service_customer_id && todos.includes(String(v.next_service_customer_id))
+  let escrito: any = doCliente && (v.next_service_date || v.next_service_km != null || v.next_service_note)
+    ? { date: v.next_service_date || null, km: v.next_service_km ?? null, note: v.next_service_note || null } : null
+  // (v136) a previsão da próxima revisão. O que a oficina escreveu manda; mas o que foi escrito antes da última revisão
+  // entregue já foi cumprido e deixa de aparecer. Com o carro na oficina não se prevê nada: a revisão pode estar a ser feita.
+  let forecast: any = null
+  if (await temM0108()) {
+    const [x] = await tx`select v.next_service_set_at, t.customer_forecast_on from vehicles v join tenants t on t.id = v.tenant_id where v.id = ${vehicleId} and v.tenant_id = ${tid}`
+    const h = await historiaDoCarro(tx, tid, vehicleId, todos, tz)
+    if (escrito && jaCumprido(x?.next_service_set_at, h)) escrito = null
+    if (x?.customer_forecast_on) {
+      if (escrito) { if (escrito.km != null && !escrito.date) escrito.estimatedDate = chegadaAosKm(Number(escrito.km), h.leituras) }
+      else if (!now) forecast = previsaoParaFora(prever(h.revisoes, h.leituras))
+    }
+  }
   return {
     tenant: { name: v.tenant_name, color: v.brand_primary || null, logoUrl: v.logo_url || null, phone: v.tenant_phone || null, address: v.tenant_address || null },
     vehicle: { plate: v.plate, brand: v.brand, model: v.model, year: v.year ?? null },
     today: hoje, now,
     lastKm: kms.length ? Math.max(...kms) : null,
-    nextService: doCliente && (v.next_service_date || v.next_service_km != null || v.next_service_note)
-      ? { date: v.next_service_date || null, km: v.next_service_km ?? null, note: v.next_service_note || null } : null,
+    nextService: escrito, forecast,
     pending: recs.map((r: any) => ({ text: r.text, since: dia(r.created_at) })),
     visits,
     bookingRequestedAt: v.page_lead_at || null,
@@ -329,7 +427,14 @@ export async function garageRoutes(app: FastifyInstance) {
         order by (r.done_at is not null), r.created_at`
       const naoFeitos = await tx`select distinct type_name from job_services where tenant_id = ${tid} and job_order_id = ${joId} and status = 'not_done'`
       const porResolver = new Set(recs.filter((x: any) => !x.done_at).map((x: any) => String(x.text).trim().toLowerCase()))
-      return { p, codigo, jo, recs, sugestoes: naoFeitos.map((x: any) => String(x.type_name)).filter((n: string) => !porResolver.has(n.trim().toLowerCase())) }
+      // (v136) a previsão da próxima revisão, como sugestão para quem escreve o próximo serviço
+      let prev: any = null
+      if (await temM0108()) {
+        const [x] = await tx`select v.next_service_set_at, t.customer_forecast_on from vehicles v join tenants t on t.id = v.tenant_id where v.id = ${p.vehicleId} and v.tenant_id = ${tid}`
+        const h = await historiaDoCarro(tx, tid, p.vehicleId, p.donos.todos, await fusoDe(tid), joId)
+        prev = { forecast: previsaoParaFora(prever(h.revisoes, h.leituras)), on: !!x?.customer_forecast_on, cumprido: jaCumprido(x?.next_service_set_at, h), revisoes: h.revisoes.length }
+      }
+      return { p, codigo, jo, recs, prev, sugestoes: naoFeitos.map((x: any) => String(x.type_name)).filter((n: string) => !porResolver.has(n.trim().toLowerCase())) }
     })
     if (!r) return reply.code(404).send({ error: 'Carro não encontrado' })
     if (r.p.motivo) return { available: false, reason: r.p.motivo }
@@ -341,7 +446,11 @@ export async function garageRoutes(app: FastifyInstance) {
       available: true, url, qr: url ? await qrEmDados(url) : null,
       tenantName: jo.tenant_name, vehicle: { plate: jo.plate, brand: jo.brand, model: jo.model }, delivered: jo.status === 'delivered',
       summary: jo.customer_summary || null,
-      nextService: { date: dele ? (jo.next_service_date || null) : null, km: dele ? (jo.next_service_km ?? null) : null, note: dele ? (jo.next_service_note || null) : null },
+      nextService: { date: dele ? (jo.next_service_date || null) : null, km: dele ? (jo.next_service_km ?? null) : null, note: dele ? (jo.next_service_note || null) : null,
+                     // (v136) escrito antes da última revisão entregue: o cliente já não o vê
+                     outdated: dele && !!(jo.next_service_date || jo.next_service_km != null || jo.next_service_note) && !!r.prev?.cumprido },
+      // (v136) a previsão pela história do carro (uma sugestão), e se o cliente a vê quando não há próximo serviço escrito
+      forecast: r.prev?.forecast || null, forecastOn: r.prev ? r.prev.on : null, revisions: r.prev ? r.prev.revisoes : null,
       recommendations: (r.recs || []).map((x: any) => ({ id: x.id, text: x.text, createdAt: x.created_at, done: !!x.done_at, doneAt: x.done_at, fromThisVisit: !!x.desta_visita })),
       suggestions: r.sugestoes || [],
       bookingRequestedAt: jo.page_lead_at || null, rotatedAt: jo.share_rotated_at || null,
